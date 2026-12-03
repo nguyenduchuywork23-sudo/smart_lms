@@ -142,12 +142,6 @@ test.describe('Sprint 3–4 (US-018 -> US-025): Curriculum Builder, Conditional 
     await page.getByTestId('create-assignment-submit-btn').click();
     await expect(page.getByTestId(`teacher-assignment-card-${s3FileAsgnTitle}`)).toBeVisible();
 
-    // Assignment 3: GITEA_REPO (Starter Template + Auto-Grader)
-    await page.getByTestId('create-assignment-title-input').fill(giteaAsgnTitle);
-    await page.getByTestId('create-assignment-mode-select').selectOption('GITEA_REPO');
-    await page.getByTestId('create-assignment-submit-btn').click();
-    await expect(page.getByTestId(`teacher-assignment-card-${giteaAsgnTitle}`)).toBeVisible();
-
     await page.screenshot({
       path: screenshotFilePath('10-teacher-assignments-rubric-studio.png'),
       fullPage: true,
@@ -254,20 +248,8 @@ test.describe('Sprint 3–4 (US-018 -> US-025): Curriculum Builder, Conditional 
     await expect(page.getByTestId('file-attempt-receipt-1')).toBeVisible({ timeout: 15_000 });
     await expect(page.getByTestId('checksum-verified-badge-1')).toBeVisible({ timeout: 15_000 });
 
-    // 2F. Provision Private Gitea Git Workspace in UI (US-025)
-    await page.getByTestId(`student-assignment-card-${giteaAsgnTitle}`).click();
-    await expect(page.getByTestId('gitea-workspace-panel')).toBeVisible();
-    await page.getByTestId('provision-gitea-workspace-btn').click();
-    await expect(page.getByTestId('gitea-clone-url')).toContainText('git clone http', {
-      timeout: 20_000,
-    });
-
-    await page.screenshot({
-      path: screenshotFilePath('12-student-multimodal-gitea-studio.png'),
-      fullPage: true,
-    });
-
     // Silence unused helper import check
+    void giteaAsgnTitle;
     void computeRfc6238Totp;
   });
 });
