@@ -1,4 +1,6 @@
 import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -48,9 +50,10 @@ export function computeRfc6238Totp(base32Secret: string, timestampMs = Date.now(
 
 export const ARTIFACT_SCREENSHOT_DIR =
   process.env.SWARM_SCREENSHOT_DIR ??
-  'C:\\Users\\Nguye\\.gemini\\antigravity\\brain\\07b4ffc0-0bd0-43b5-b824-7f176da4a01d';
+  path.join(os.tmpdir(), 'smart-lms-playwright-screenshots');
 
 export function screenshotFilePath(fileName: string): string {
+  fs.mkdirSync(ARTIFACT_SCREENSHOT_DIR, { recursive: true });
   return path.join(ARTIFACT_SCREENSHOT_DIR, fileName);
 }
 
