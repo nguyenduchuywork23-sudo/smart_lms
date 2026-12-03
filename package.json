@@ -1,0 +1,31 @@
+{
+  "name": "smart-lms",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Zero-Contact Asynchronous Learning Management System (4-Tier RBAC)",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace=@smart-lms/shared && npm run build --workspace=@smart-lms/api && npm run build --workspace=@smart-lms/web",
+    "lint": "npm run lint --workspaces --if-present",
+    "typecheck": "npm run build --workspace=@smart-lms/shared && npm run typecheck --workspaces",
+    "openapi:generate": "npm run openapi:generate --workspace=@smart-lms/api && npm run openapi:types --workspace=@smart-lms/shared",
+    "test": "npm run build --workspace=@smart-lms/shared && npm run test --workspaces --if-present",
+    "test:e2e": "npm run build --workspace=@smart-lms/shared && npm run test:e2e --workspace=@smart-lms/api",
+    "test:playwright": "playwright test",
+    "prisma:validate": "npm run prisma:validate --workspace=@smart-lms/api",
+    "prisma:generate": "npm run prisma:generate --workspace=@smart-lms/api",
+    "prisma:migrate": "npm run prisma:migrate --workspace=@smart-lms/api",
+    "prisma:seed": "npm run prisma:seed --workspace=@smart-lms/api"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.0",
+    "@typescript-eslint/eslint-plugin": "^8.15.0",
+    "@typescript-eslint/parser": "^8.15.0",
+    "eslint": "^8.57.1",
+    "prettier": "^3.3.3",
+    "typescript": "^5.6.3"
+  }
+}

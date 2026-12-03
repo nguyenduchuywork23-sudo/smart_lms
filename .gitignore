@@ -1,0 +1,36 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Build outputs
+dist/
+build/
+.next/
+out/
+*.tsbuildinfo
+.swc/
+.turbo/
+
+# Environment variables & secrets (strictly exclude .env and .env.*, keep .env.example)
+.env
+.env.*
+!.env.example
+**/gitea_token
+*.pem
+*.key
+
+# Testing & QA artifacts
+coverage/
+playwright-report/
+test-results/
+blob-report/
+playwright/.cache/
+
+# Logs, PIDs & OS files
+logs/
+*.log
+*.pid
+npm-debug.log*
+.DS_Store
+Thumbs.db

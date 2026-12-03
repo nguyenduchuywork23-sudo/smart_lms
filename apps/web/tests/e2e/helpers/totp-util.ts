@@ -1,0 +1,60 @@
+import * as crypto from 'node:crypto';
+import * as path from 'node:path';
+
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+export function decodeBase32(input: string): Buffer {
+  const cleaned = input.replace(/=+$/, '').replace(/\s+/g, '').toUpperCase();
+  let bits = 0;
+  let value = 0;
+  const output: number[] = [];
+
+  for (const ch of cleaned) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) {
+      throw new Error(`Invalid Base32 character: ${ch}`);
+    }
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      output.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+
+  return Buffer.from(output);
+}
+
+/**
+ * Pure Node crypto RFC 6238 TOTP generator (SHA-1, 6 digits, 30s step).
+ */
+export function computeRfc6238Totp(base32Secret: string, timestampMs = Date.now()): string {
+  const key = decodeBase32(base32Secret);
+  const counter = Math.floor(timestampMs / 1000 / 30);
+  const counterBuf = Buffer.alloc(8);
+  counterBuf.writeBigUInt64BE(BigInt(counter), 0);
+
+  const hmac = crypto.createHmac('sha1', key).update(counterBuf).digest();
+  const offset = (hmac[hmac.length - 1] ?? 0) & 0x0f;
+  const binary =
+    (((hmac[offset] ?? 0) & 0x7f) << 24) |
+    (((hmac[offset + 1] ?? 0) & 0xff) << 16) |
+    (((hmac[offset + 2] ?? 0) & 0xff) << 8) |
+    ((hmac[offset + 3] ?? 0) & 0xff);
+
+  const otp = binary % 1_000_000;
+  return String(otp).padStart(6, '0');
+}
+
+export const ARTIFACT_SCREENSHOT_DIR =
+  process.env.SWARM_SCREENSHOT_DIR ??
+  'C:\\Users\\Nguye\\.gemini\\antigravity\\brain\\07b4ffc0-0bd0-43b5-b824-7f176da4a01d';
+
+export function screenshotFilePath(fileName: string): string {
+  return path.join(ARTIFACT_SCREENSHOT_DIR, fileName);
+}
+
+export const API_BASE_URL =
+  process.env.PLAYWRIGHT_API_URL ?? 'http://localhost:4000/api/v1';
+
+export const SHARED_SEED_PASSWORD = 'SmartLms@2026!';

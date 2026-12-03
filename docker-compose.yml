@@ -1,0 +1,342 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: smart_lms_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-lms_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-SmartLmsPgSecret2026!}
+      POSTGRES_DB: ${POSTGRES_DB:-smart_lms}
+      GITEA_DB_NAME: ${GITEA_DB_NAME:-gitea_db}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./docker/postgres/init-multi-db.sql:/docker-entrypoint-initdb.d/init-multi-db.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-lms_user} -d $${POSTGRES_DB:-smart_lms}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - smart_lms_net
+
+  redis:
+    image: redis:7-alpine
+    container_name: smart_lms_redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - ${REDIS_PASSWORD:-SmartLmsRedisSecret2026!}
+      - --maxmemory-policy
+      - noeviction
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a $${REDIS_PASSWORD:-SmartLmsRedisSecret2026!} ping | grep PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - smart_lms_net
+
+  minio:
+    image: elestio/minio:latest
+    container_name: smart_lms_minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-lms_minio_admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-SmartLmsMinioSecret2026!}
+      MINIO_API_CORS_ALLOW_ORIGIN: "${CORS_ORIGIN:-http://localhost:3000},http://127.0.0.1:3000"
+    ports:
+      - "${MINIO_API_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - smart_lms_net
+
+  minio-init:
+    image: elestio/minio:latest
+    container_name: smart_lms_minio_init
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_INTERNAL_ENDPOINT: http://minio:9000
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-lms_minio_admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-SmartLmsMinioSecret2026!}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+    volumes:
+      - ./docker/minio/init-buckets.sh:/scripts/init-buckets.sh:ro
+    entrypoint:
+      - /bin/sh
+      - -c
+      - "tr -d '\\r' < /scripts/init-buckets.sh > /tmp/init-buckets.sh && chmod +x /tmp/init-buckets.sh && /tmp/init-buckets.sh"
+    networks:
+      - smart_lms_net
+
+  gitea:
+    image: gitea/gitea:1.22
+    container_name: smart_lms_gitea
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      USER_UID: "1000"
+      USER_GID: "1000"
+      GITEA__database__DB_TYPE: postgres
+      GITEA__database__HOST: postgres:5432
+      GITEA__database__NAME: ${GITEA_DB_NAME:-gitea_db}
+      GITEA__database__USER: ${POSTGRES_USER:-lms_user}
+      GITEA__database__PASSWD: ${POSTGRES_PASSWORD:-SmartLmsPgSecret2026!}
+      GITEA__server__DOMAIN: localhost
+      GITEA__server__HTTP_PORT: "3000"
+      GITEA__server__ROOT_URL: http://localhost:${GITEA_HTTP_PORT:-3002}/
+      GITEA__server__SSH_DOMAIN: localhost
+      GITEA__server__SSH_PORT: "${GITEA_SSH_PORT:-2222}"
+      GITEA__server__SSH_LISTEN_PORT: "22"
+      GITEA__security__INSTALL_LOCK: "true"
+      GITEA__service__DISABLE_REGISTRATION: "true"
+      GITEA__webhook__ALLOWED_HOST_LIST: "*"
+    ports:
+      - "${GITEA_HTTP_PORT:-3002}:3000"
+      - "${GITEA_SSH_PORT:-2222}:22"
+    volumes:
+      - gitea_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3000/api/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+    networks:
+      - smart_lms_net
+
+  gitea-init:
+    image: gitea/gitea:1.22
+    container_name: smart_lms_gitea_init
+    restart: "no"
+    depends_on:
+      gitea:
+        condition: service_healthy
+    environment:
+      GITEA_INTERNAL_URL: http://gitea:3000
+      GITEA_ADMIN_USERNAME: ${GITEA_ADMIN_USERNAME:-lms-gitea-admin}
+      GITEA_ADMIN_PASSWORD: ${GITEA_ADMIN_PASSWORD:-SmartLmsGiteaAdmin2026!}
+      GITEA_ADMIN_EMAIL: ${GITEA_ADMIN_EMAIL:-gitea-admin@lms.edu}
+      GITEA_INITIAL_TOKEN: ${GITEA_ADMIN_TOKEN:-}
+    volumes:
+      - gitea_data:/data
+      - gitea_bootstrap:/gitea-bootstrap
+      - ./docker/gitea/bootstrap-gitea.sh:/scripts/bootstrap-gitea.sh:ro
+    entrypoint:
+      - /bin/bash
+      - -c
+      - "tr -d '\\r' < /scripts/bootstrap-gitea.sh > /tmp/bootstrap-gitea.sh && chmod +x /tmp/bootstrap-gitea.sh && /tmp/bootstrap-gitea.sh"
+    networks:
+      - smart_lms_net
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+      target: api
+    container_name: smart_lms_api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      gitea:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      gitea-init:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: production
+      PORT: "4000"
+      API_PORT: "4000"
+      RUN_MIGRATIONS: "true"
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-lms_user}:${POSTGRES_PASSWORD:-SmartLmsPgSecret2026!}@postgres:5432/${POSTGRES_DB:-smart_lms}?schema=public
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-SmartLmsRedisSecret2026!}
+      REDIS_CACHE_DB: ${REDIS_CACHE_DB:-0}
+      REDIS_QUEUE_DB: ${REDIS_QUEUE_DB:-1}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-SmartLmsRedisSecret2026!}@redis:6379/${REDIS_CACHE_DB:-0}
+      JWT_SECRET: ${JWT_SECRET:-smart_lms_jwt_access_secret_key_2026_min_32_chars_secure}
+      JWT_ACCESS_EXPIRES_IN: ${JWT_ACCESS_EXPIRES_IN:-15m}
+      JWT_PRE_AUTH_SECRET: ${JWT_PRE_AUTH_SECRET:-smart_lms_jwt_preauth_secret_key_2026_min_32_chars_secure}
+      JWT_PRE_AUTH_EXPIRES_IN: ${JWT_PRE_AUTH_EXPIRES_IN:-5m}
+      REFRESH_TOKEN_TTL_SECONDS: ${REFRESH_TOKEN_TTL_SECONDS:-604800}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      TOTP_ISSUER: ${TOTP_ISSUER:-SmartLMS}
+      TOTP_ENCRYPTION_KEY: ${TOTP_ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-mock-google-client-id.apps.googleusercontent.com}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-mock-google-client-secret}
+      GOOGLE_CALLBACK_URL: ${GOOGLE_CALLBACK_URL:-http://localhost:4000/api/v1/auth/oauth/google/callback}
+      GITEA_OAUTH_CLIENT_ID: ${GITEA_OAUTH_CLIENT_ID:-mock-gitea-oauth-client-id}
+      GITEA_OAUTH_CLIENT_SECRET: ${GITEA_OAUTH_CLIENT_SECRET:-mock-gitea-oauth-client-secret}
+      GITEA_OAUTH_CALLBACK_URL: ${GITEA_OAUTH_CALLBACK_URL:-http://localhost:4000/api/v1/auth/oauth/gitea/callback}
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-https://idp.lms.edu}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-mock-oidc-client-id}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-mock-oidc-client-secret}
+      OIDC_CALLBACK_URL: ${OIDC_CALLBACK_URL:-http://localhost:4000/api/v1/auth/oauth/oidc/callback}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-lms_minio_admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-SmartLmsMinioSecret2026!}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-lms_minio_admin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-SmartLmsMinioSecret2026!}
+      MINIO_REGION: ${MINIO_REGION:-us-east-1}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_INTERNAL_ENDPOINT: http://minio:9000
+      MINIO_PUBLIC_ENDPOINT: ${MINIO_PUBLIC_ENDPOINT:-http://localhost:9000}
+      MINIO_BUCKET_CURRICULUM: ${MINIO_BUCKET_CURRICULUM:-lms-curriculum}
+      MINIO_BUCKET_SUBMISSIONS: ${MINIO_BUCKET_SUBMISSIONS:-lms-submissions}
+      MINIO_BUCKET_TICKETS: ${MINIO_BUCKET_TICKETS:-lms-tickets}
+      MINIO_BUCKET_PROCTORING: ${MINIO_BUCKET_PROCTORING:-lms-proctoring}
+      GITEA_URL: http://gitea:3000
+      GITEA_INTERNAL_URL: http://gitea:3000
+      GITEA_PUBLIC_URL: ${GITEA_PUBLIC_URL:-http://localhost:3002}
+      GITEA_ADMIN_USERNAME: ${GITEA_ADMIN_USERNAME:-lms-gitea-admin}
+      GITEA_ADMIN_PASSWORD: ${GITEA_ADMIN_PASSWORD:-SmartLmsGiteaAdmin2026!}
+      GITEA_ADMIN_TOKEN: ${GITEA_ADMIN_TOKEN:-}
+      GITEA_WEBHOOK_SECRET: ${GITEA_WEBHOOK_SECRET:-smart_lms_gitea_webhook_hmac_secret_2026}
+    ports:
+      - "${API_PORT:-4000}:4000"
+    volumes:
+      - gitea_bootstrap:/gitea-bootstrap:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/api/v1/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks:
+      - smart_lms_net
+
+  worker:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+      target: worker
+    container_name: smart_lms_worker
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      gitea:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      gitea-init:
+        condition: service_completed_successfully
+    environment:
+      NODE_ENV: production
+      WORKER_PORT: "4001"
+      RUN_MIGRATIONS: "false"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-lms_user}:${POSTGRES_PASSWORD:-SmartLmsPgSecret2026!}@postgres:5432/${POSTGRES_DB:-smart_lms}?schema=public
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-SmartLmsRedisSecret2026!}
+      REDIS_CACHE_DB: ${REDIS_CACHE_DB:-0}
+      REDIS_QUEUE_DB: ${REDIS_QUEUE_DB:-1}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-SmartLmsRedisSecret2026!}@redis:6379/${REDIS_CACHE_DB:-0}
+      JWT_SECRET: ${JWT_SECRET:-smart_lms_jwt_access_secret_key_2026_min_32_chars_secure}
+      TOTP_ENCRYPTION_KEY: ${TOTP_ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
+      SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210}
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-lms_minio_admin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-SmartLmsMinioSecret2026!}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-lms_minio_admin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-SmartLmsMinioSecret2026!}
+      MINIO_REGION: ${MINIO_REGION:-us-east-1}
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_INTERNAL_ENDPOINT: http://minio:9000
+      MINIO_PUBLIC_ENDPOINT: ${MINIO_PUBLIC_ENDPOINT:-http://localhost:9000}
+      MINIO_BUCKET_CURRICULUM: ${MINIO_BUCKET_CURRICULUM:-lms-curriculum}
+      MINIO_BUCKET_SUBMISSIONS: ${MINIO_BUCKET_SUBMISSIONS:-lms-submissions}
+      MINIO_BUCKET_TICKETS: ${MINIO_BUCKET_TICKETS:-lms-tickets}
+      MINIO_BUCKET_PROCTORING: ${MINIO_BUCKET_PROCTORING:-lms-proctoring}
+      GITEA_URL: http://gitea:3000
+      GITEA_INTERNAL_URL: http://gitea:3000
+      GITEA_PUBLIC_URL: ${GITEA_PUBLIC_URL:-http://localhost:3002}
+      GITEA_ADMIN_USERNAME: ${GITEA_ADMIN_USERNAME:-lms-gitea-admin}
+      GITEA_ADMIN_PASSWORD: ${GITEA_ADMIN_PASSWORD:-SmartLmsGiteaAdmin2026!}
+      GITEA_ADMIN_TOKEN: ${GITEA_ADMIN_TOKEN:-}
+      GITEA_WEBHOOK_SECRET: ${GITEA_WEBHOOK_SECRET:-smart_lms_gitea_webhook_hmac_secret_2026}
+    tmpfs:
+      - /tmp/autograde-work:rw,exec,size=512m
+    volumes:
+      - gitea_bootstrap:/gitea-bootstrap:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4001/worker/health >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks:
+      - smart_lms_net
+
+  web:
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000/api/v1}
+    container_name: smart_lms_web
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      HOSTNAME: 0.0.0.0
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000/api/v1}
+      INTERNAL_API_URL: http://api:4000/api/v1
+      JWT_SECRET: ${JWT_SECRET:-smart_lms_jwt_access_secret_key_2026_min_32_chars_secure}
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO /dev/null http://127.0.0.1:3000/api/health || wget -qO /dev/null http://127.0.0.1:3000/login || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    networks:
+      - smart_lms_net
+
+networks:
+  smart_lms_net:
+    driver: bridge
+
+volumes:
+  pg_data:
+  redis_data:
+  minio_data:
+  gitea_data:
+  gitea_bootstrap:
