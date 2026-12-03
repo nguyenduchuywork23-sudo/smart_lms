@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import {
   API_BASE_URL,
-  computeRfc6238Totp,
+  generateFreshRfc6238Totp,
   screenshotFilePath,
   SHARED_SEED_PASSWORD,
 } from './helpers/totp-util';
@@ -29,7 +29,7 @@ async function authenticatePrivilegedViaApi(email: string): Promise<string> {
     body: JSON.stringify({}),
   });
   const setupBody = (await setupRes.json()) as { secret: string };
-  const code = computeRfc6238Totp(setupBody.secret);
+  const code = await generateFreshRfc6238Totp(setupBody.secret);
 
   const enableRes = await fetch(`${API_BASE_URL}/auth/2fa/enable`, {
     method: 'POST',

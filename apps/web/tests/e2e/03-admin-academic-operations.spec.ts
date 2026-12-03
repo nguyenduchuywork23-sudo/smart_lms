@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import {
   API_BASE_URL,
-  computeRfc6238Totp,
+  generateFreshRfc6238Totp,
   screenshotFilePath,
   SHARED_SEED_PASSWORD,
 } from './helpers/totp-util';
@@ -100,7 +100,7 @@ test.describe('US-007 & US-014..US-017: Admin Mandatory 2FA, Catalog, Bulk CSV, 
 
     if (page.url().includes('/2fa/setup')) {
       const secret = (await page.getByTestId('totp-manual-secret').innerText()).trim();
-      const otp = computeRfc6238Totp(secret);
+      const otp = await generateFreshRfc6238Totp(secret);
       await page.getByTestId('totp-setup-code-input').fill(otp);
       await page.getByTestId('totp-enable-submit-btn').click();
       await expect(page.getByTestId('recovery-codes-modal')).toBeVisible();

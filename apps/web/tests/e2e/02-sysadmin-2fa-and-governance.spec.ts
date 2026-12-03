@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import {
-  computeRfc6238Totp,
+  generateFreshRfc6238Totp,
   screenshotFilePath,
   SHARED_SEED_PASSWORD,
 } from './helpers/totp-util';
@@ -33,7 +33,7 @@ test.describe('US-007 & US-010..US-013: SysAdmin Mandatory 2FA Onboarding, Setti
       });
 
       const rawSecret = (await secretEl.innerText()).trim();
-      const otpCode = computeRfc6238Totp(rawSecret);
+      const otpCode = await generateFreshRfc6238Totp(rawSecret);
 
       await page.getByTestId('totp-setup-code-input').fill(otpCode);
       await page.getByTestId('totp-enable-submit-btn').click();

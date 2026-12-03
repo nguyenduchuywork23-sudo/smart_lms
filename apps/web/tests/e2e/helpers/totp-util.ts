@@ -48,6 +48,31 @@ export function computeRfc6238Totp(base32Secret: string, timestampMs = Date.now(
   return String(otp).padStart(6, '0');
 }
 
+const usedTotpStepsBySecret = new Map<string, number>();
+
+/**
+ * Generates a fresh RFC 6238 TOTP code, waiting for the next 30s window via setTimeout
+ * if < 5s remain in the current window or if the current step was already used for this secret.
+ */
+export async function generateFreshRfc6238Totp(base32Secret: string): Promise<string> {
+  const normalized = base32Secret.replace(/=+$/, '').replace(/\s+/g, '').toUpperCase();
+  let nowMs = Date.now();
+  let step = Math.floor(nowMs / 30_000);
+  const msIntoStep = nowMs % 30_000;
+  const remainingMs = 30_000 - msIntoStep;
+  const lastUsedStep = usedTotpStepsBySecret.get(normalized);
+
+  if (remainingMs < 5_000 || lastUsedStep === step) {
+    const waitMs = remainingMs + 250;
+    await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+    nowMs = Date.now();
+    step = Math.floor(nowMs / 30_000);
+  }
+
+  usedTotpStepsBySecret.set(normalized, step);
+  return computeRfc6238Totp(normalized, nowMs);
+}
+
 export const ARTIFACT_SCREENSHOT_DIR =
   process.env.SWARM_SCREENSHOT_DIR ??
   path.join(os.tmpdir(), 'smart-lms-playwright-screenshots');
