@@ -48,28 +48,46 @@ export function computeRfc6238Totp(base32Secret: string, timestampMs = Date.now(
   return String(otp).padStart(6, '0');
 }
 
-const usedTotpStepsBySecret = new Map<string, number>();
+const TOTP_USED_FILE = path.join(os.tmpdir(), 'smart-lms-playwright-totp-used.json');
+
+function readUsedTotpSteps(): Record<string, number> {
+  try {
+    if (!fs.existsSync(TOTP_USED_FILE)) return {};
+    return JSON.parse(fs.readFileSync(TOTP_USED_FILE, 'utf8')) as Record<string, number>;
+  } catch {
+    return {};
+  }
+}
+
+function writeUsedTotpSteps(data: Record<string, number>): void {
+  fs.writeFileSync(TOTP_USED_FILE, JSON.stringify(data), 'utf8');
+}
 
 /**
- * Generates a fresh RFC 6238 TOTP code, waiting for the next 30s window via setTimeout
- * if < 5s remain in the current window or if the current step was already used for this secret.
+ * Generates a fresh RFC 6238 TOTP code, persisting used steps per userKey in os.tmpdir()
+ * so consecutive Playwright runs never replay a step within the 30s/60s Redis replay window.
  */
-export async function generateFreshRfc6238Totp(base32Secret: string): Promise<string> {
+export async function generateFreshRfc6238Totp(
+  base32Secret: string,
+  userKey = 'default',
+): Promise<string> {
   const normalized = base32Secret.replace(/=+$/, '').replace(/\s+/g, '').toUpperCase();
+  const used = readUsedTotpSteps();
   let nowMs = Date.now();
   let step = Math.floor(nowMs / 30_000);
-  const msIntoStep = nowMs % 30_000;
-  const remainingMs = 30_000 - msIntoStep;
-  const lastUsedStep = usedTotpStepsBySecret.get(normalized);
+  const remainingMs = 30_000 - (nowMs % 30_000);
+  const lastUsedStep = used[userKey];
 
-  if (remainingMs < 5_000 || lastUsedStep === step) {
-    const waitMs = remainingMs + 250;
+  if (remainingMs < 5_000 || (lastUsedStep !== undefined && step <= lastUsedStep)) {
+    const targetStep = Math.max(step + 1, (lastUsedStep ?? step) + 1);
+    const waitMs = Math.max(250, targetStep * 30_000 - nowMs + 250);
     await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
     nowMs = Date.now();
     step = Math.floor(nowMs / 30_000);
   }
 
-  usedTotpStepsBySecret.set(normalized, step);
+  used[userKey] = step;
+  writeUsedTotpSteps(used);
   return computeRfc6238Totp(normalized, nowMs);
 }
 

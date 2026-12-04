@@ -100,7 +100,7 @@ test.describe('US-007 & US-014..US-017: Admin Mandatory 2FA, Catalog, Bulk CSV, 
 
     if (page.url().includes('/2fa/setup')) {
       const secret = (await page.getByTestId('totp-manual-secret').innerText()).trim();
-      const otp = await generateFreshRfc6238Totp(secret);
+      const otp = await generateFreshRfc6238Totp(secret, 'admin@lms.edu');
       await page.getByTestId('totp-setup-code-input').fill(otp);
       await page.getByTestId('totp-enable-submit-btn').click();
       await expect(page.getByTestId('recovery-codes-modal')).toBeVisible();

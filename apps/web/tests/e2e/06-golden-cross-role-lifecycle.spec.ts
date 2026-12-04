@@ -29,7 +29,7 @@ async function authenticatePrivilegedViaApi(email: string): Promise<string> {
     body: JSON.stringify({}),
   });
   const setupBody = (await setupRes.json()) as { secret: string };
-  const code = await generateFreshRfc6238Totp(setupBody.secret);
+  const code = await generateFreshRfc6238Totp(setupBody.secret, 'totp-06');
 
   const enableRes = await fetch(`${API_BASE_URL}/auth/2fa/enable`, {
     method: 'POST',
