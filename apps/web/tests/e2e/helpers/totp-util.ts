@@ -50,43 +50,54 @@ export function computeRfc6238Totp(base32Secret: string, timestampMs = Date.now(
 
 const TOTP_USED_FILE = path.join(os.tmpdir(), 'smart-lms-playwright-totp-used.json');
 
-function readUsedTotpSteps(): Record<string, number> {
+interface UsedTotpEntry {
+  step: number;
+  ts: number;
+}
+
+function readUsedTotpSteps(nowMs: number): Record<string, UsedTotpEntry> {
   try {
     if (!fs.existsSync(TOTP_USED_FILE)) return {};
-    return JSON.parse(fs.readFileSync(TOTP_USED_FILE, 'utf8')) as Record<string, number>;
+    const raw = JSON.parse(fs.readFileSync(TOTP_USED_FILE, 'utf8')) as Record<string, UsedTotpEntry>;
+    const pruned: Record<string, UsedTotpEntry> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (v && typeof v.step === 'number' && typeof v.ts === 'number' && nowMs - v.ts <= 120_000) {
+        pruned[k] = v;
+      }
+    }
+    return pruned;
   } catch {
     return {};
   }
 }
 
-function writeUsedTotpSteps(data: Record<string, number>): void {
+function writeUsedTotpSteps(data: Record<string, UsedTotpEntry>): void {
   fs.writeFileSync(TOTP_USED_FILE, JSON.stringify(data), 'utf8');
 }
 
 /**
  * Generates a fresh RFC 6238 TOTP code, persisting used steps per userKey in os.tmpdir()
- * so consecutive Playwright runs never replay a step within the 30s/60s Redis replay window.
+ * with 120s TTL. Always computes the code from Date.now() AFTER waiting (never jumps steps).
  */
 export async function generateFreshRfc6238Totp(
   base32Secret: string,
   userKey = 'default',
 ): Promise<string> {
   const normalized = base32Secret.replace(/=+$/, '').replace(/\s+/g, '').toUpperCase();
-  const used = readUsedTotpSteps();
   let nowMs = Date.now();
+  const used = readUsedTotpSteps(nowMs);
   let step = Math.floor(nowMs / 30_000);
   const remainingMs = 30_000 - (nowMs % 30_000);
-  const lastUsedStep = used[userKey];
+  const lastUsedStep = used[userKey]?.step;
 
   if (remainingMs < 5_000 || (lastUsedStep !== undefined && step <= lastUsedStep)) {
-    const targetStep = Math.max(step + 1, (lastUsedStep ?? step) + 1);
-    const waitMs = Math.max(250, targetStep * 30_000 - nowMs + 250);
+    const waitMs = remainingMs + 500;
     await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
     nowMs = Date.now();
     step = Math.floor(nowMs / 30_000);
   }
 
-  used[userKey] = step;
+  used[userKey] = { step, ts: nowMs };
   writeUsedTotpSteps(used);
   return computeRfc6238Totp(normalized, nowMs);
 }
