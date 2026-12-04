@@ -51,7 +51,7 @@ export function computeRfc6238Totp(base32Secret: string, timestampMs = Date.now(
 const TOTP_USED_FILE = path.join(os.tmpdir(), 'smart-lms-playwright-totp-used.json');
 
 interface UsedTotpEntry {
-  step: number;
+  steps: number[];
   ts: number;
 }
 
@@ -61,7 +61,7 @@ function readUsedTotpSteps(nowMs: number): Record<string, UsedTotpEntry> {
     const raw = JSON.parse(fs.readFileSync(TOTP_USED_FILE, 'utf8')) as Record<string, UsedTotpEntry>;
     const pruned: Record<string, UsedTotpEntry> = {};
     for (const [k, v] of Object.entries(raw)) {
-      if (v && typeof v.step === 'number' && typeof v.ts === 'number' && nowMs - v.ts <= 120_000) {
+      if (v && Array.isArray(v.steps) && typeof v.ts === 'number' && nowMs - v.ts <= 120_000) {
         pruned[k] = v;
       }
     }
@@ -76,8 +76,8 @@ function writeUsedTotpSteps(data: Record<string, UsedTotpEntry>): void {
 }
 
 /**
- * Generates a fresh RFC 6238 TOTP code, persisting used steps per userKey in os.tmpdir()
- * with 120s TTL. Always computes the code from Date.now() AFTER waiting (never jumps steps).
+ * Generates a fresh RFC 6238 TOTP code, trying unused window=1 steps (N, N+1, N-1)
+ * before waiting for the next 30s window. Persists used steps per userKey in os.tmpdir().
  */
 export async function generateFreshRfc6238Totp(
   base32Secret: string,
@@ -86,20 +86,28 @@ export async function generateFreshRfc6238Totp(
   const normalized = base32Secret.replace(/=+$/, '').replace(/\s+/g, '').toUpperCase();
   let nowMs = Date.now();
   const used = readUsedTotpSteps(nowMs);
-  let step = Math.floor(nowMs / 30_000);
+  const usedSteps = new Set(used[userKey]?.steps ?? []);
+  const currentStep = Math.floor(nowMs / 30_000);
   const remainingMs = 30_000 - (nowMs % 30_000);
-  const lastUsedStep = used[userKey]?.step;
 
-  if (remainingMs < 5_000 || (lastUsedStep !== undefined && step <= lastUsedStep)) {
+  const candidates =
+    remainingMs >= 5_000
+      ? [currentStep, currentStep + 1, currentStep - 1]
+      : [currentStep + 1, currentStep - 1];
+
+  let chosenStep = candidates.find((s) => !usedSteps.has(s));
+
+  if (chosenStep === undefined) {
     const waitMs = remainingMs + 500;
     await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
     nowMs = Date.now();
-    step = Math.floor(nowMs / 30_000);
+    chosenStep = Math.floor(nowMs / 30_000);
   }
 
-  used[userKey] = { step, ts: nowMs };
+  usedSteps.add(chosenStep);
+  used[userKey] = { steps: Array.from(usedSteps), ts: nowMs };
   writeUsedTotpSteps(used);
-  return computeRfc6238Totp(normalized, nowMs);
+  return computeRfc6238Totp(normalized, chosenStep * 30_000);
 }
 
 export const ARTIFACT_SCREENSHOT_DIR =

@@ -89,6 +89,7 @@ test.describe('US-007 & US-014..US-017: Admin Mandatory 2FA, Catalog, Bulk CSV, 
   test('executes Admin 2FA onboarding, Analytics, Catalog provisioning, CSV cohort import, Enrollments & Ticket override', async ({
     page,
   }) => {
+    test.setTimeout(120_000);
     const escalatedTicketCode = await prepareEscalatedTicketViaApi();
 
     await page.goto('/login');

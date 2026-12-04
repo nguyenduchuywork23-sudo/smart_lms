@@ -128,6 +128,7 @@ test.describe('US-026..US-034: Golden End-to-End Cross-Role Lifecycle (Teacher <
     page,
   }) => {
     test.setTimeout(120_000);
+    test.setTimeout(120_000);
     const { sectionId, student2Token } = await setupGoldenSection();
     const tag = Date.now().toString().slice(-4);
     const moduleTitle = `Golden Module ${tag}`;

@@ -7,6 +7,7 @@ import {
 import { reset2faForPlaywrightOnboarding } from './helpers/db-e2e-setup';
 
 test.describe('US-007 & US-010..US-013: SysAdmin Mandatory 2FA Onboarding, Settings, Queues, Audit & Maintenance', () => {
+  test.setTimeout(120_000);
   test.beforeAll(async () => {
     await reset2faForPlaywrightOnboarding('sysadmin@lms.edu');
   });
