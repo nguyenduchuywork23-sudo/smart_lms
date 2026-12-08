@@ -1,10 +1,18 @@
 #!/bin/bash
 set -euo pipefail
 
-GITEA_URL="${GITEA_INTERNAL_URL:-http://gitea:3000}"
+GITEA_URL="${GITEA_INTERNAL_URL:-}"
+if [ -z "${GITEA_URL}" ]; then
+  if curl -fsS "http://localhost:3000/api/healthz" >/dev/null 2>&1; then
+    GITEA_URL="http://localhost:3000"
+  else
+    GITEA_URL="http://gitea:3000"
+  fi
+fi
 ADMIN_USER="${GITEA_ADMIN_USERNAME:-lms-gitea-admin}"
 ADMIN_PASS="${GITEA_ADMIN_PASSWORD:-SmartLmsGiteaAdmin2026!}"
 ADMIN_EMAIL="${GITEA_ADMIN_EMAIL:-gitea-admin@lms.edu}"
+SEED_USER_PASS="${LMS_SEED_PASSWORD:-SmartLms@2026!}"
 BOOTSTRAP_DIR="/gitea-bootstrap"
 TOKEN_FILE="${BOOTSTRAP_DIR}/gitea_token"
 APP_INI="/data/gitea/conf/app.ini"
@@ -64,14 +72,20 @@ if [ -s "${TOKEN_FILE}" ]; then
   fi
 fi
 
-# 2. Otherwise check env-supplied token if valid
-if [ -z "${TOKEN}" ] && [ -n "${GITEA_INITIAL_TOKEN:-}" ] && [ "${GITEA_INITIAL_TOKEN}" != "pending_bootstrap" ]; then
-  TOKEN_CHECK=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: token ${GITEA_INITIAL_TOKEN}" "${GITEA_URL}/api/v1/user" || true)
-  if [ "${TOKEN_CHECK}" = "200" ]; then
-    echo "[gitea-init] Provided GITEA_INITIAL_TOKEN verified."
-    TOKEN="${GITEA_INITIAL_TOKEN}"
-  fi
-fi
+# 2. Otherwise check env-supplied token if valid (ignoring placeholder values)
+case "${GITEA_INITIAL_TOKEN:-}" in
+  ""|pending_bootstrap|replace-*)
+    ;;
+  *)
+    if [ -z "${TOKEN}" ]; then
+      TOKEN_CHECK=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: token ${GITEA_INITIAL_TOKEN}" "${GITEA_URL}/api/v1/user" || true)
+      if [ "${TOKEN_CHECK}" = "200" ]; then
+        echo "[gitea-init] Provided GITEA_INITIAL_TOKEN verified."
+        TOKEN="${GITEA_INITIAL_TOKEN}"
+      fi
+    fi
+    ;;
+esac
 
 # 3. Otherwise generate a fresh admin API access token idempotently
 if [ -z "${TOKEN}" ]; then
@@ -110,5 +124,118 @@ if [ "${API_VERSION_STATUS}" != "200" ]; then
   echo "[gitea-init] ERROR: Gitea API token readiness verification failed (HTTP ${API_VERSION_STATUS})."
   exit 1
 fi
+
+# ------------------------------------------------------------------------------
+# 4. Idempotently seed LMS Organizations, Starter Template Repo, and LMS Users
+# ------------------------------------------------------------------------------
+ensure_gitea_org() {
+  local org_name="$1"
+  local full_name="$2"
+  local visibility="$3"
+  local status
+  status=$(curl -s -o /dev/null -w "%{http_code}" \
+    -H "Authorization: token ${TOKEN}" \
+    "${GITEA_URL}/api/v1/orgs/${org_name}" || true)
+  if [ "${status}" != "200" ]; then
+    echo "[gitea-init] Creating Gitea organization ${org_name} (${visibility})..."
+    curl -fsS -X POST "${GITEA_URL}/api/v1/orgs" \
+      -H "Authorization: token ${TOKEN}" \
+      -H "Content-Type: application/json" \
+      -d "{\"username\":\"${org_name}\",\"full_name\":\"${full_name}\",\"visibility\":\"${visibility}\",\"repo_admin_change_team_access\":true}" >/dev/null
+  fi
+}
+
+ensure_gitea_user() {
+  local username="$1"
+  local email="$2"
+  local full_name="$3"
+  local status
+  status=$(curl -s -o /dev/null -w "%{http_code}" \
+    -H "Authorization: token ${TOKEN}" \
+    "${GITEA_URL}/api/v1/users/${username}" || true)
+  if [ "${status}" != "200" ]; then
+    echo "[gitea-init] Creating Gitea LMS user ${username} (${email})..."
+    curl -fsS -X POST "${GITEA_URL}/api/v1/admin/users" \
+      -H "Authorization: token ${TOKEN}" \
+      -H "Content-Type: application/json" \
+      -d "{\"username\":\"${username}\",\"email\":\"${email}\",\"full_name\":\"${full_name}\",\"password\":\"${SEED_USER_PASS}\",\"must_change_password\":false,\"visibility\":\"public\"}" >/dev/null
+  fi
+}
+
+ensure_template_file() {
+  local file_path="$1"
+  local content_b64="$2"
+  local commit_msg="$3"
+  local status
+  status=$(curl -s -o /dev/null -w "%{http_code}" \
+    -H "Authorization: token ${TOKEN}" \
+    "${GITEA_URL}/api/v1/repos/lms-templates/cs301-starter/contents/${file_path}?ref=main" || true)
+  if [ "${status}" != "200" ]; then
+    echo "[gitea-init] Seeding starter file lms-templates/cs301-starter/${file_path}..."
+    curl -fsS -X POST "${GITEA_URL}/api/v1/repos/lms-templates/cs301-starter/contents/${file_path}" \
+      -H "Authorization: token ${TOKEN}" \
+      -H "Content-Type: application/json" \
+      -d "{\"message\":\"${commit_msg}\",\"content\":\"${content_b64}\",\"branch\":\"main\"}" >/dev/null
+  fi
+}
+
+ensure_gitea_org "lms-templates" "Smart LMS Starter Templates" "public"
+ensure_gitea_org "2026f-cs301-01" "CS301-01 Distributed Systems (Fall 2026)" "private"
+
+TEMPLATE_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+  -H "Authorization: token ${TOKEN}" \
+  "${GITEA_URL}/api/v1/repos/lms-templates/cs301-starter" || true)
+
+if [ "${TEMPLATE_STATUS}" != "200" ]; then
+  echo "[gitea-init] Creating template repository lms-templates/cs301-starter..."
+  curl -fsS -X POST "${GITEA_URL}/api/v1/orgs/lms-templates/repos" \
+    -H "Authorization: token ${TOKEN}" \
+    -H "Content-Type: application/json" \
+    -d '{"name":"cs301-starter","description":"CS301 Distributed Systems Node.js Starter Template","private":false,"auto_init":true,"default_branch":"main","template":true}' >/dev/null
+fi
+
+# Enforce template=true and default_branch=main idempotently
+curl -fsS -X PATCH "${GITEA_URL}/api/v1/repos/lms-templates/cs301-starter" \
+  -H "Authorization: token ${TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"template":true,"default_branch":"main"}' >/dev/null
+
+INDEX_JS_B64=$(printf '%s' 'function sum(a, b) {
+  return a + b;
+}
+
+module.exports = { sum };
+' | base64 | tr -d '\r\n')
+
+TEST_JS_B64=$(printf '%s' 'const assert = require("node:assert/strict");
+const { sum } = require("./index");
+assert.equal(sum(2, 3), 5);
+console.log("STARTER_SELF_CHECK_OK");
+' | base64 | tr -d '\r\n')
+
+PKG_JSON_B64=$(printf '%s' '{
+  "name": "cs301-starter",
+  "version": "1.0.0",
+  "description": "Smart LMS CS301 Starter Workspace",
+  "main": "index.js",
+  "scripts": {
+    "test": "node test.js"
+  }
+}
+' | base64 | tr -d '\r\n')
+
+README_B64=$(printf '%s' '# CS301 Starter Workspace
+
+Implement the exported functions in `index.js` and push to `main` to trigger automated grading.
+' | base64 | tr -d '\r\n')
+
+ensure_template_file "index.js" "${INDEX_JS_B64}" "chore: seed starter index.js"
+ensure_template_file "test.js" "${TEST_JS_B64}" "chore: seed starter test.js"
+ensure_template_file "package.json" "${PKG_JSON_B64}" "chore: seed starter package.json"
+ensure_template_file "README.md" "${README_B64}" "chore: seed starter README.md"
+
+ensure_gitea_user "teacher-lms" "teacher@lms.edu" "Dr. Nguyen Minh Khoa"
+ensure_gitea_user "student1-lms" "student1@lms.edu" "Tran Thu Ha"
+ensure_gitea_user "student2-lms" "student2@lms.edu" "Le Hoang Nam"
 
 echo "[gitea-init] Gitea bootstrap complete and API verified ready."

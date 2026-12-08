@@ -416,11 +416,21 @@ describe('EPIC 6 (US-022 -> US-025): Multi-Modal Assignments, Rubrics, Direct S3
       /\/$/,
       '',
     );
-    const giteaToken = process.env.GITEA_ADMIN_TOKEN ?? '';
+    const giteaToken = (process.env.GITEA_ADMIN_TOKEN ?? '').trim();
+    const isPlaceholderToken =
+      !giteaToken ||
+      /^(replace[-_]|pending[-_]bootstrap|changeme|placeholder|<)/i.test(giteaToken);
+    const giteaAdminUser = process.env.GITEA_ADMIN_USERNAME?.trim() || 'lms-gitea-admin';
+    const giteaAdminPass =
+      process.env.GITEA_ADMIN_PASSWORD?.trim() || 'SmartLmsGiteaAdmin2026!';
+    const giteaAuthorization = !isPlaceholderToken
+      ? `token ${giteaToken}`
+      : `Basic ${Buffer.from(`${giteaAdminUser}:${giteaAdminPass}`, 'utf8').toString('base64')}`;
+
     const authHeaders: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json',
-      ...(giteaToken ? { Authorization: `token ${giteaToken}` } : {}),
+      Authorization: giteaAuthorization,
     };
 
     const existingFileRes = await fetch(

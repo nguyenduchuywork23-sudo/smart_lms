@@ -187,4 +187,54 @@ describe('TotpService (AES-256-GCM, RFC 6238, Replay Lock & Single-Use Recovery 
       }),
     ).rejects.toThrow(UnauthorizedException);
   });
+
+  it('returns the exact same unverified TOTP secret across concurrent and consecutive StrictMode setupTotp calls', async () => {
+    interface StoredTotpState {
+      encryptedSecret: string;
+      iv: string;
+      authTag: string;
+      recoveryCodesHash: string[];
+      verifiedAt: Date | null;
+    }
+
+    let savedTotpSecret: StoredTotpState | null = null;
+    const upsertMock = jest.fn().mockImplementation(
+      async ({ create }: { create: StoredTotpState }) => {
+        savedTotpSecret = create;
+        return savedTotpSecret;
+      },
+    );
+
+    const mockPrisma = {
+      user: {
+        findUnique: jest.fn().mockImplementation(async () => ({
+          id: sysadminAuthUser.sub,
+          email: sysadminAuthUser.email,
+          totpEnabled: false,
+          totpSecret: savedTotpSecret,
+        })),
+      },
+      totpSecret: {
+        upsert: upsertMock,
+      },
+    } as unknown as PrismaService;
+
+    const service = new TotpService(
+      mockPrisma,
+      {} as unknown as RedisService,
+      {} as unknown as AuditService,
+      {} as unknown as TokenRotationService,
+    );
+
+    const [concurrent1, concurrent2] = await Promise.all([
+      service.setupTotp(sysadminAuthUser),
+      service.setupTotp(sysadminAuthUser),
+    ]);
+    expect(concurrent1.secret).toBe(concurrent2.secret);
+    expect(upsertMock).toHaveBeenCalledTimes(1);
+
+    const subsequent = await service.setupTotp(sysadminAuthUser);
+    expect(subsequent.secret).toBe(concurrent1.secret);
+    expect(upsertMock).toHaveBeenCalledTimes(1);
+  });
 });

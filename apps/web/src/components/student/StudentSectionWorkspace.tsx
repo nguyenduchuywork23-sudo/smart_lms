@@ -91,6 +91,11 @@ export function StudentSectionWorkspace({
 }: StudentSectionWorkspaceProps): React.ReactElement {
   const { pushToast } = useToast();
 
+  const [isHydrated, setIsHydrated] = React.useState<boolean>(false);
+  React.useEffect(() => {
+    setIsHydrated(true);
+  }, []);
+
   const [tree, setTree] = React.useState<ApiSchemas['CurriculumTreeResponseDto']>(initialTree);
   const [assignments, setAssignments] =
     React.useState<ApiSchemas['AssignmentResponseDto'][]>(initialAssignments);
@@ -258,7 +263,11 @@ export function StudentSectionWorkspace({
   const receivedPeerReviews = submissionWorkspace?.receivedPeerReviews ?? [];
 
   return (
-    <div className="space-y-6" data-testid="student-section-workspace">
+    <div
+      className="space-y-6"
+      data-testid="student-section-workspace"
+      data-hydrated={isHydrated ? 'true' : 'false'}
+    >
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-card p-5 shadow-sm">
         <div>
           <div className="flex items-center gap-2.5">
@@ -603,6 +612,8 @@ export function StudentSectionWorkspace({
                               key={asgn.id}
                               type="button"
                               data-testid={`student-assignment-card-${asgn.title}`}
+                              data-selected={isSelected ? 'true' : 'false'}
+                              aria-pressed={isSelected}
                               onClick={() => setSelectedAssignmentId(asgn.id)}
                               className={`rounded-xl border p-3 text-left text-xs transition-all space-y-1.5 ${
                                 isSelected
