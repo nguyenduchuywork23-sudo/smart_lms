@@ -146,3 +146,46 @@ export async function ensureStudent2SubmissionTarget(): Promise<{
     await prisma.$disconnect();
   }
 }
+
+export async function resolveSeedSectionId(sectionCode = 'CS301-01'): Promise<string> {
+  const prisma = new PrismaClient();
+  try {
+    const section = await prisma.courseSection.findFirstOrThrow({
+      where: { sectionCode },
+      select: { id: true },
+    });
+    return section.id;
+  } finally {
+    await prisma.$disconnect();
+  }
+}
+
+export async function ensureStudentEnrolledInSection(
+  studentEmail: string,
+  sectionId: string,
+): Promise<void> {
+  const prisma = new PrismaClient();
+  try {
+    const student = await prisma.user.findUniqueOrThrow({
+      where: { email: studentEmail },
+      select: { id: true },
+    });
+    await prisma.courseEnrollment.upsert({
+      where: {
+        sectionId_userId: {
+          sectionId,
+          userId: student.id,
+        },
+      },
+      update: { enrollmentStatus: 'ACTIVE' },
+      create: {
+        sectionId,
+        userId: student.id,
+        sectionRole: 'STUDENT',
+        enrollmentStatus: 'ACTIVE',
+      },
+    });
+  } finally {
+    await prisma.$disconnect();
+  }
+}

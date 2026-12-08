@@ -34,8 +34,8 @@ test.describe('US-025 (BLOCKED-BY-US-025): Gitea Assignment & Workspace Provisio
     await page.getByTestId('login-submit-button').click();
     await page.waitForURL(/\/student/);
 
-    await page.goto(`/student/courses/${sectionId}`);
-    await page.getByTestId('student-tab-assignments').click();
+    await page.goto(`/student/sections/${sectionId}`);
+    await page.getByTestId('student-tab-learning').click();
     await page.getByTestId(`student-assignment-card-${giteaAsgnTitle}`).click();
     await expect(page.getByTestId('gitea-workspace-panel')).toBeVisible();
     await page.getByTestId('provision-gitea-workspace-btn').click();
