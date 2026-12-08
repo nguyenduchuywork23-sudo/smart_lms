@@ -191,9 +191,15 @@ test.describe('Sprint 3–4 (US-018 -> US-025): Curriculum Builder, Conditional 
 
     await page.goto(`/student/sections/${sectionId}`);
     await expect(page.getByTestId('student-section-workspace')).toBeVisible();
+    await expect(page.getByTestId('student-section-workspace')).toHaveAttribute(
+      'data-hydrated',
+      'true',
+    );
 
     // 2A. Verify Rich-Text Assignment is initially LOCKED by Prerequisite Gate (US-019)
-    await page.getByTestId(`student-assignment-card-${richTextAsgnTitle}`).click();
+    const richTextCard = page.getByTestId(`student-assignment-card-${richTextAsgnTitle}`);
+    await richTextCard.click();
+    await expect(richTextCard).toHaveAttribute('data-selected', 'true');
     await expect(page.getByTestId('assignment-locked-gate-banner')).toBeVisible();
 
     // 2B. Open Video Lesson & sync 30s Telemetry Heartbeat -> 100% watchPercent >= 85% (US-020)
@@ -217,7 +223,8 @@ test.describe('Sprint 3–4 (US-018 -> US-025): Curriculum Builder, Conditional 
     });
 
     // 2D. Gated Rich-Text Assignment is now UNLOCKED -> Save Draft + Submit Final Attempt #1 (US-023)
-    await page.getByTestId(`student-assignment-card-${richTextAsgnTitle}`).click();
+    await richTextCard.click();
+    await expect(richTextCard).toHaveAttribute('data-selected', 'true');
     await expect(page.getByTestId('richtext-submission-editor')).toBeVisible();
     await page
       .getByTestId('richtext-editor-textarea')

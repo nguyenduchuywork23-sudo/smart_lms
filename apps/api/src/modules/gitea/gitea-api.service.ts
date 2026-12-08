@@ -87,11 +87,34 @@ interface GiteaUserApiResponse {
   readonly username?: string;
 }
 
+interface GiteaAccessTokenApiResponse {
+  readonly id?: number;
+  readonly name?: string;
+  readonly sha1?: string;
+}
+
+const DEFAULT_GITEA_ADMIN_USERNAME = 'lms-gitea-admin';
+const DEFAULT_GITEA_ADMIN_PASSWORD = 'SmartLmsGiteaAdmin2026!';
+const DEFAULT_LMS_SEED_PASSWORD = 'SmartLms@2026!';
+
+export function isPlaceholderGiteaToken(token: string | null | undefined): boolean {
+  if (!token) {
+    return true;
+  }
+  const trimmed = token.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  return /^(replace[-_]|pending[-_]bootstrap|changeme|placeholder|<)/i.test(trimmed);
+}
+
 @Injectable()
 export class GiteaApiService {
   private readonly logger = new Logger(GiteaApiService.name);
   private readonly internalUrl: string;
   private readonly publicUrl: string;
+  private cachedMintedAdminToken: string | null = null;
+  private inflightTokenMintPromise: Promise<string> | null = null;
 
   constructor(private readonly prisma: PrismaService) {
     this.internalUrl = (
@@ -110,13 +133,27 @@ export class GiteaApiService {
     return this.publicUrl;
   }
 
+  private getAdminCredentials(): { readonly username: string; readonly password: string } {
+    const username =
+      process.env.GITEA_ADMIN_USERNAME?.trim() || DEFAULT_GITEA_ADMIN_USERNAME;
+    const password =
+      process.env.GITEA_ADMIN_PASSWORD?.trim() || DEFAULT_GITEA_ADMIN_PASSWORD;
+    return { username, password };
+  }
+
+  private buildBasicAuthHeader(): string {
+    const { username, password } = this.getAdminCredentials();
+    return `Basic ${Buffer.from(`${username}:${password}`, 'utf8').toString('base64')}`;
+  }
+
   /**
    * Resolves the bootstrapped Gitea admin token from env, `/gitea-bootstrap/gitea_token`,
-   * or `SystemSetting('gitea.adminToken')`.
+   * `SystemSetting('gitea.adminToken')`, or auto-mints via Gitea Admin Basic Auth when
+   * running on the host with a `.env.example` placeholder token.
    */
   async resolveAdminToken(): Promise<string> {
     const envToken = process.env.GITEA_ADMIN_TOKEN?.trim();
-    if (envToken && envToken.length > 0) {
+    if (envToken && !isPlaceholderGiteaToken(envToken)) {
       return envToken;
     }
 
@@ -124,7 +161,7 @@ export class GiteaApiService {
     try {
       if (fs.existsSync(bootstrapFilePath)) {
         const fileToken = fs.readFileSync(bootstrapFilePath, 'utf8').trim();
-        if (fileToken.length > 0) {
+        if (fileToken.length > 0 && !isPlaceholderGiteaToken(fileToken)) {
           return fileToken;
         }
       }
@@ -132,26 +169,288 @@ export class GiteaApiService {
       // Ignore filesystem probe failure outside container
     }
 
-    const setting = await this.prisma.systemSetting.findUnique({
-      where: { key: 'gitea.adminToken' },
-      select: { valueJson: true },
-    });
-    if (setting && typeof setting.valueJson === 'string' && setting.valueJson.trim().length > 0) {
-      return setting.valueJson.trim();
-    }
-    if (
-      setting &&
-      setting.valueJson !== null &&
-      typeof setting.valueJson === 'object' &&
-      !Array.isArray(setting.valueJson)
-    ) {
-      const record = setting.valueJson as Record<string, unknown>;
-      if (typeof record.token === 'string' && record.token.trim().length > 0) {
-        return record.token.trim();
-      }
+    if (this.cachedMintedAdminToken && !isPlaceholderGiteaToken(this.cachedMintedAdminToken)) {
+      return this.cachedMintedAdminToken;
     }
 
-    return '';
+    try {
+      const setting = await this.prisma.systemSetting?.findUnique?.({
+        where: { key: 'gitea.adminToken' },
+        select: { valueJson: true },
+      });
+      if (
+        setting &&
+        typeof setting.valueJson === 'string' &&
+        !isPlaceholderGiteaToken(setting.valueJson)
+      ) {
+        return setting.valueJson.trim();
+      }
+      if (
+        setting &&
+        setting.valueJson !== null &&
+        typeof setting.valueJson === 'object' &&
+        !Array.isArray(setting.valueJson)
+      ) {
+        const record = setting.valueJson as Record<string, unknown>;
+        if (
+          typeof record.token === 'string' &&
+          !isPlaceholderGiteaToken(record.token)
+        ) {
+          return record.token.trim();
+        }
+      }
+    } catch {
+      // Ignore DB lookup errors in isolated unit tests
+    }
+
+    return this.mintAdminTokenViaBasicAuth();
+  }
+
+  private async mintAdminTokenViaBasicAuth(): Promise<string> {
+    if (this.inflightTokenMintPromise) {
+      return this.inflightTokenMintPromise;
+    }
+
+    const promise = (async (): Promise<string> => {
+      try {
+        const { username } = this.getAdminCredentials();
+        const basicAuth = this.buildBasicAuthHeader();
+        const tokenName = `smart-lms-host-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+        const resp = await fetch(
+          `${this.internalUrl}/api/v1/users/${encodeURIComponent(username)}/tokens`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: basicAuth,
+              Accept: 'application/json',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              name: tokenName,
+              scopes: ['all'],
+            }),
+            signal: AbortSignal.timeout(5000),
+          },
+        );
+
+        if (!resp.ok) {
+          return '';
+        }
+
+        const data = (await resp.json()) as GiteaAccessTokenApiResponse;
+        const minted = data.sha1?.trim() ?? '';
+        if (minted.length > 0 && !isPlaceholderGiteaToken(minted)) {
+          this.cachedMintedAdminToken = minted;
+          try {
+            await this.prisma.systemSetting?.updateMany?.({
+              where: { key: 'gitea.adminToken' },
+              data: { valueJson: { token: minted } },
+            });
+          } catch {
+            // Ignore best-effort SystemSetting cache write failure
+          }
+          return minted;
+        }
+        return '';
+      } catch {
+        return '';
+      }
+    })().finally(() => {
+      this.inflightTokenMintPromise = null;
+    });
+
+    this.inflightTokenMintPromise = promise;
+    return promise;
+  }
+
+  async resolveAdminAuthHeader(): Promise<string> {
+    const token = await this.resolveAdminToken();
+    if (token && !isPlaceholderGiteaToken(token)) {
+      return `token ${token}`;
+    }
+    return this.buildBasicAuthHeader();
+  }
+
+  /**
+   * Idempotently bootstraps `lms-templates/cs301-starter` (`template: true`, `index.js`,
+   * `test.js`, `package.json`, `README.md`) when missing on a fresh clone/host setup.
+   */
+  async ensureDefaultStarterTemplateBootstrapped(): Promise<void> {
+    const authHeader = await this.resolveAdminAuthHeader();
+    const headers: Record<string, string> = {
+      Authorization: authHeader,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    };
+
+    const orgCheck = await fetch(`${this.internalUrl}/api/v1/orgs/lms-templates`, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(8000),
+    });
+    if (orgCheck.status === 404) {
+      await fetch(`${this.internalUrl}/api/v1/orgs`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          username: 'lms-templates',
+          full_name: 'Smart LMS Starter Templates',
+          visibility: 'public',
+          repo_admin_change_team_access: true,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+    }
+
+    const repoCheck = await fetch(
+      `${this.internalUrl}/api/v1/repos/lms-templates/cs301-starter`,
+      {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(8000),
+      },
+    );
+
+    if (repoCheck.status === 404) {
+      await fetch(`${this.internalUrl}/api/v1/orgs/lms-templates/repos`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          name: 'cs301-starter',
+          description: 'CS301 Distributed Systems Node.js Starter Template',
+          private: false,
+          auto_init: true,
+          default_branch: 'main',
+          template: true,
+        }),
+        signal: AbortSignal.timeout(10_000),
+      });
+    }
+
+    await fetch(`${this.internalUrl}/api/v1/repos/lms-templates/cs301-starter`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        template: true,
+        default_branch: 'main',
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+
+    const starterFiles: ReadonlyArray<{
+      readonly path: string;
+      readonly content: string;
+    }> = [
+      {
+        path: 'index.js',
+        content: 'function sum(a, b) {\n  return a + b;\n}\n\nmodule.exports = { sum };\n',
+      },
+      {
+        path: 'test.js',
+        content:
+          'const assert = require("node:assert/strict");\nconst { sum } = require("./index");\nassert.equal(sum(2, 3), 5);\nconsole.log("STARTER_SELF_CHECK_OK");\n',
+      },
+      {
+        path: 'package.json',
+        content: JSON.stringify(
+          {
+            name: 'cs301-starter',
+            version: '1.0.0',
+            main: 'index.js',
+            scripts: { test: 'node test.js' },
+          },
+          null,
+          2,
+        ),
+      },
+      {
+        path: 'README.md',
+        content: '# CS301 Starter Workspace\n\nImplement `sum(a, b)` in `index.js`.\n',
+      },
+    ];
+
+    for (const file of starterFiles) {
+      const fileCheck = await fetch(
+        `${this.internalUrl}/api/v1/repos/lms-templates/cs301-starter/contents/${file.path}?ref=main`,
+        {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(8000),
+        },
+      );
+      if (fileCheck.status === 404) {
+        await fetch(
+          `${this.internalUrl}/api/v1/repos/lms-templates/cs301-starter/contents/${file.path}`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              message: `chore: seed starter ${file.path}`,
+              content: Buffer.from(file.content, 'utf8').toString('base64'),
+              branch: 'main',
+            }),
+            signal: AbortSignal.timeout(8000),
+          },
+        );
+      }
+    }
+  }
+
+  private async ensureLmsGiteaUserExists(
+    giteaUsername: string,
+    headers: Record<string, string>,
+  ): Promise<void> {
+    const cleanUsername = giteaUsername.trim();
+    if (!cleanUsername) {
+      return;
+    }
+
+    const userCheck = await fetch(
+      `${this.internalUrl}/api/v1/users/${encodeURIComponent(cleanUsername)}`,
+      {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(6000),
+      },
+    );
+    if (userCheck.ok) {
+      return;
+    }
+    if (userCheck.status !== 404) {
+      return;
+    }
+
+    let email = `${cleanUsername}@lms.edu`;
+    let fullName = cleanUsername;
+    try {
+      const dbUser = await this.prisma.user?.findFirst?.({
+        where: { giteaUsername: cleanUsername },
+        select: { email: true, fullName: true },
+      });
+      if (dbUser?.email) {
+        email = dbUser.email;
+      }
+      if (dbUser?.fullName) {
+        fullName = dbUser.fullName;
+      }
+    } catch {
+      // Ignore DB fallback errors
+    }
+
+    const seedPassword = process.env.LMS_SEED_PASSWORD?.trim() || DEFAULT_LMS_SEED_PASSWORD;
+    await fetch(`${this.internalUrl}/api/v1/admin/users`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        username: cleanUsername,
+        email,
+        full_name: fullName,
+        password: seedPassword,
+        must_change_password: false,
+        visibility: 'public',
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
   }
 
   async checkHealth(): Promise<GiteaHealthStatus> {
@@ -170,16 +469,16 @@ export class GiteaApiService {
 
       let version: string | undefined;
       let adminUsername: string | undefined;
-      const token = await this.resolveAdminToken();
+      const authHeader = await this.resolveAdminAuthHeader();
 
-      if (token) {
+      if (authHeader) {
         const [verResp, userResp] = await Promise.all([
           fetch(`${this.internalUrl}/api/v1/version`, {
-            headers: { Authorization: `token ${token}` },
+            headers: { Authorization: authHeader },
             signal: AbortSignal.timeout(5000),
           }),
           fetch(`${this.internalUrl}/api/v1/user`, {
-            headers: { Authorization: `token ${token}` },
+            headers: { Authorization: authHeader },
             signal: AbortSignal.timeout(5000),
           }),
         ]);
@@ -217,13 +516,17 @@ export class GiteaApiService {
     owner: string,
     repo: string,
   ): Promise<GiteaTemplateRepoMetadata> {
-    const token = await this.resolveAdminToken();
+    const authHeader = await this.resolveAdminAuthHeader();
     const headers: Record<string, string> = {
       Accept: 'application/json',
-      ...(token ? { Authorization: `token ${token}` } : {}),
+      Authorization: authHeader,
     };
 
-    const resp = await fetch(
+    const isCanonicalDefaultTemplate =
+      owner.trim().toLowerCase() === 'lms-templates' &&
+      repo.trim().toLowerCase() === 'cs301-starter';
+
+    let resp = await fetch(
       `${this.internalUrl}/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
       {
         method: 'GET',
@@ -231,6 +534,18 @@ export class GiteaApiService {
         signal: AbortSignal.timeout(8000),
       },
     );
+
+    if (resp.status === 404 && isCanonicalDefaultTemplate) {
+      await this.ensureDefaultStarterTemplateBootstrapped();
+      resp = await fetch(
+        `${this.internalUrl}/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+        {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(8000),
+        },
+      );
+    }
 
     if (resp.status === 404) {
       throw new BadRequestException({
@@ -246,7 +561,22 @@ export class GiteaApiService {
       });
     }
 
-    const data = (await resp.json()) as GiteaRepoApiResponse;
+    let data = (await resp.json()) as GiteaRepoApiResponse;
+    if (data.template !== true && isCanonicalDefaultTemplate) {
+      await this.ensureDefaultStarterTemplateBootstrapped();
+      const patchedResp = await fetch(
+        `${this.internalUrl}/api/v1/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+        {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(8000),
+        },
+      );
+      if (patchedResp.ok) {
+        data = (await patchedResp.json()) as GiteaRepoApiResponse;
+      }
+    }
+
     if (data.template !== true) {
       throw new BadRequestException({
         errorCode: 'GITEA_REPO_NOT_MARKED_TEMPLATE',
@@ -277,13 +607,10 @@ export class GiteaApiService {
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9_.-]/g, '-');
-    const token = await this.resolveAdminToken();
-    if (!token) {
-      throw new Error('GITEA_ADMIN_TOKEN is not configured');
-    }
+    const authHeader = await this.resolveAdminAuthHeader();
 
     const headers: Record<string, string> = {
-      Authorization: `token ${token}`,
+      Authorization: authHeader,
       Accept: 'application/json',
       'Content-Type': 'application/json',
     };
@@ -347,10 +674,7 @@ export class GiteaApiService {
   async provisionStudentRepositoryFromTemplate(
     input: ProvisionStudentRepoInput,
   ): Promise<ProvisionedStudentRepoResult> {
-    const token = await this.resolveAdminToken();
-    if (!token) {
-      throw new BadGatewayException('GITEA_ADMIN_TOKEN is not configured');
-    }
+    const authHeader = await this.resolveAdminAuthHeader();
 
     const normalizedOrg = input.targetOrg
       .trim()
@@ -365,7 +689,7 @@ export class GiteaApiService {
     await this.ensureSectionOrganization(normalizedOrg);
 
     const headers: Record<string, string> = {
-      Authorization: `token ${token}`,
+      Authorization: authHeader,
       Accept: 'application/json',
       'Content-Type': 'application/json',
     };
@@ -384,7 +708,11 @@ export class GiteaApiService {
     if (existingResp.ok) {
       repoData = (await existingResp.json()) as GiteaRepoApiResponse;
     } else if (existingResp.status === 404) {
-      const genResp = await fetch(
+      const isCanonicalDefaultTemplate =
+        input.templateOwner.trim().toLowerCase() === 'lms-templates' &&
+        input.templateRepo.trim().toLowerCase() === 'cs301-starter';
+
+      let genResp = await fetch(
         `${this.internalUrl}/api/v1/repos/${encodeURIComponent(input.templateOwner)}/${encodeURIComponent(input.templateRepo)}/generate`,
         {
           method: 'POST',
@@ -400,6 +728,26 @@ export class GiteaApiService {
           signal: AbortSignal.timeout(12_000),
         },
       );
+
+      if ((genResp.status === 404 || genResp.status === 422) && isCanonicalDefaultTemplate) {
+        await this.ensureDefaultStarterTemplateBootstrapped();
+        genResp = await fetch(
+          `${this.internalUrl}/api/v1/repos/${encodeURIComponent(input.templateOwner)}/${encodeURIComponent(input.templateRepo)}/generate`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              owner: normalizedOrg,
+              name: normalizedRepo,
+              description: 'Smart LMS Student Coding Assignment Workspace',
+              private: true,
+              git_content: true,
+              default_branch: 'main',
+            }),
+            signal: AbortSignal.timeout(12_000),
+          },
+        );
+      }
 
       if (!genResp.ok) {
         const errText = await genResp.text();
@@ -418,8 +766,10 @@ export class GiteaApiService {
     }
 
     if (input.studentGiteaUsername && input.studentGiteaUsername.trim().length > 0) {
+      const cleanStudentUser = input.studentGiteaUsername.trim();
+      await this.ensureLmsGiteaUserExists(cleanStudentUser, headers);
       const collaboratorResp = await fetch(
-        `${this.internalUrl}/api/v1/repos/${encodeURIComponent(normalizedOrg)}/${encodeURIComponent(normalizedRepo)}/collaborators/${encodeURIComponent(input.studentGiteaUsername.trim())}`,
+        `${this.internalUrl}/api/v1/repos/${encodeURIComponent(normalizedOrg)}/${encodeURIComponent(normalizedRepo)}/collaborators/${encodeURIComponent(cleanStudentUser)}`,
         {
           method: 'PUT',
           headers,
@@ -429,7 +779,7 @@ export class GiteaApiService {
       );
       if (!collaboratorResp.ok && collaboratorResp.status !== 404) {
         this.logger.warn(
-          `Gitea collaborator grant returned ${collaboratorResp.status} for ${input.studentGiteaUsername}`,
+          `Gitea collaborator grant returned ${collaboratorResp.status} for ${cleanStudentUser}`,
         );
       }
     }
@@ -498,11 +848,12 @@ export class GiteaApiService {
    */
   async buildInternalAuthenticatedCloneUrl(repoOwner: string, repoName: string): Promise<string> {
     const token = await this.resolveAdminToken();
+    const { username, password } = this.getAdminCredentials();
     const parsedBase = new URL(this.internalUrl);
-    if (token) {
-      const adminUser = process.env.GITEA_ADMIN_USERNAME ?? 'lms-gitea-admin';
-      parsedBase.username = encodeURIComponent(adminUser);
-      parsedBase.password = encodeURIComponent(token);
+    const credentialSecret = token && !isPlaceholderGiteaToken(token) ? token : password;
+    if (credentialSecret) {
+      parsedBase.username = encodeURIComponent(username);
+      parsedBase.password = encodeURIComponent(credentialSecret);
     }
     parsedBase.pathname = `/${encodeURIComponent(repoOwner)}/${encodeURIComponent(repoName)}.git`;
     return parsedBase.toString();
