@@ -26,7 +26,7 @@ describe('AssignmentsService (US-022)', () => {
   };
   let redis: { getJson: jest.Mock; setJson: jest.Mock; set: jest.Mock; del: jest.Mock };
   let audit: { record: jest.Mock };
-  let gitea: { ensureAssignmentTemplateRepo: jest.Mock };
+  let gitea: { verifyTemplateRepository: jest.Mock };
 
   const baseDates = {
     availableFrom: '2026-01-01T00:00:00.000Z',
@@ -61,7 +61,7 @@ describe('AssignmentsService (US-022)', () => {
     };
     audit = { record: jest.fn().mockResolvedValue(undefined) };
     gitea = {
-      ensureAssignmentTemplateRepo: jest
+      verifyTemplateRepository: jest
         .fn()
         .mockResolvedValue({ owner: 'org', repoName: 'tpl-1', cloneUrl: 'http://gitea/org/tpl-1.git' }),
     };
@@ -194,7 +194,7 @@ describe('AssignmentsService (US-022)', () => {
       });
 
       expect(res.id).toBe('asgn-1');
-      expect(gitea.ensureAssignmentTemplateRepo).not.toHaveBeenCalled();
+      expect(gitea.verifyTemplateRepository).not.toHaveBeenCalled();
       expect(audit.record).toHaveBeenCalledTimes(1);
     });
 
