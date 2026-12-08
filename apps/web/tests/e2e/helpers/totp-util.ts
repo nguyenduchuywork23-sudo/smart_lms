@@ -2,6 +2,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { Locator, Page } from '@playwright/test';
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
@@ -123,3 +124,29 @@ export const API_BASE_URL =
   process.env.PLAYWRIGHT_API_URL ?? 'http://localhost:4000/api/v1';
 
 export const SHARED_SEED_PASSWORD = 'SmartLms@2026!';
+
+/**
+ * Tracks /auth/2fa/setup responses on a Playwright page (handling React StrictMode
+ * double-invocation in dev) and returns the secret from the FINAL setup response.
+ */
+export function trackFinal2faSetupSecret(page: Page): {
+  getSecret: (fallbackLocator: Locator) => Promise<string>;
+} {
+  let lastSetupSecret = '';
+  page.on('response', async (res) => {
+    if (res.url().includes('/auth/2fa/setup') && res.ok()) {
+      try {
+        const body = (await res.json()) as { secret?: string };
+        if (body.secret) lastSetupSecret = body.secret;
+      } catch {
+        // ignore non-json
+      }
+    }
+  });
+  return {
+    getSecret: async (fallbackLocator: Locator) => {
+      await page.waitForLoadState('networkidle');
+      return lastSetupSecret || (await fallbackLocator.innerText()).trim();
+    },
+  };
+}
