@@ -7,6 +7,7 @@ import { formatDateTime } from '@/lib/utils';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { MaintenanceSignOutButton } from '@/components/portal/maintenance-sign-out-button';
 
 export default async function MaintenancePage(): Promise<React.ReactElement> {
   const res = await apiServerFetch<ApiSchemas['PublicSystemStatusResponseDto']>(
@@ -61,6 +62,7 @@ export default async function MaintenancePage(): Promise<React.ReactElement> {
               SysAdmin recovery access remains operational
             </div>
             <div className="flex items-center gap-2">
+              <MaintenanceSignOutButton />
               <Button variant="outline" asChild className="border-slate-700 bg-slate-800 text-white hover:bg-slate-700">
                 <Link href="/login">SysAdmin Sign In</Link>
               </Button>
