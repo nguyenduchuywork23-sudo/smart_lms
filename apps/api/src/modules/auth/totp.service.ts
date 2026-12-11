@@ -52,6 +52,8 @@ export class TotpService {
     window: 1,
   });
 
+  private readonly inflightSetupByUser = new Map<string, Promise<TotpSetupResponseDto>>();
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly redisService: RedisService,
@@ -75,6 +77,19 @@ export class TotpService {
   }
 
   async setupTotp(currentUser: AuthenticatedUser): Promise<TotpSetupResponseDto> {
+    const existingInflight = this.inflightSetupByUser.get(currentUser.sub);
+    if (existingInflight) {
+      return existingInflight;
+    }
+
+    const promise = this.executeSetupTotp(currentUser).finally(() => {
+      this.inflightSetupByUser.delete(currentUser.sub);
+    });
+    this.inflightSetupByUser.set(currentUser.sub, promise);
+    return promise;
+  }
+
+  private async executeSetupTotp(currentUser: AuthenticatedUser): Promise<TotpSetupResponseDto> {
     const user = await this.prisma.user.findUnique({
       where: { id: currentUser.sub },
       include: { totpSecret: true },
@@ -94,9 +109,36 @@ export class TotpService {
       });
     }
 
+    const issuer = this.getIssuer();
+
+    if (!user.totpEnabled && user.totpSecret && user.totpSecret.verifiedAt === null) {
+      try {
+        const existingSecret = decryptAes256Gcm(
+          {
+            ciphertext: user.totpSecret.encryptedSecret,
+            iv: user.totpSecret.iv,
+            authTag: user.totpSecret.authTag,
+          },
+          this.getEncryptionKey(),
+        );
+        if (existingSecret && existingSecret.trim().length > 0) {
+          const otpauthUrl = this.totp.keyuri(user.email, issuer, existingSecret);
+          const qrCodeDataUrl = await QRCode.toDataURL(otpauthUrl);
+          return {
+            secret: existingSecret,
+            otpauthUrl,
+            qrCodeDataUrl,
+            issuer,
+            accountName: user.email,
+          };
+        }
+      } catch {
+        // Fall through and rotate secret if stored unverified ciphertext cannot be decrypted
+      }
+    }
+
     const secret = this.totp.generateSecret(20);
     const encrypted = encryptAes256Gcm(secret, this.getEncryptionKey());
-    const issuer = this.getIssuer();
     const otpauthUrl = this.totp.keyuri(user.email, issuer, secret);
     const qrCodeDataUrl = await QRCode.toDataURL(otpauthUrl);
 

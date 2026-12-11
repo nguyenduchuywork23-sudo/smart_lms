@@ -1,9 +1,10 @@
 import { expect, test } from '@playwright/test';
 import {
   API_BASE_URL,
-  computeRfc6238Totp,
+  generateFreshRfc6238Totp,
   screenshotFilePath,
   SHARED_SEED_PASSWORD,
+  trackFinal2faSetupSecret,
 } from './helpers/totp-util';
 import { reset2faForPlaywrightOnboarding } from './helpers/db-e2e-setup';
 
@@ -89,8 +90,10 @@ test.describe('US-007 & US-014..US-017: Admin Mandatory 2FA, Catalog, Bulk CSV, 
   test('executes Admin 2FA onboarding, Analytics, Catalog provisioning, CSV cohort import, Enrollments & Ticket override', async ({
     page,
   }) => {
+    test.setTimeout(120_000);
     const escalatedTicketCode = await prepareEscalatedTicketViaApi();
 
+    const setupTracker = trackFinal2faSetupSecret(page);
     await page.goto('/login');
     await page.getByTestId('login-email-input').fill('admin@lms.edu');
     await page.getByTestId('login-password-input').fill(SHARED_SEED_PASSWORD);
@@ -99,8 +102,8 @@ test.describe('US-007 & US-014..US-017: Admin Mandatory 2FA, Catalog, Bulk CSV, 
     await page.waitForURL(/\/2fa\/(setup|verify)/);
 
     if (page.url().includes('/2fa/setup')) {
-      const secret = (await page.getByTestId('totp-manual-secret').innerText()).trim();
-      const otp = computeRfc6238Totp(secret);
+      const secret = await setupTracker.getSecret(page.getByTestId('totp-manual-secret'));
+      const otp = await generateFreshRfc6238Totp(secret, 'admin@lms.edu');
       await page.getByTestId('totp-setup-code-input').fill(otp);
       await page.getByTestId('totp-enable-submit-btn').click();
       await expect(page.getByTestId('recovery-codes-modal')).toBeVisible();

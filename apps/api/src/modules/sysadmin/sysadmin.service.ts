@@ -490,17 +490,23 @@ export class SysAdminService implements OnModuleDestroy {
         signal: AbortSignal.timeout(3000),
       });
       let version: string | null = null;
-      const token = process.env.GITEA_ADMIN_TOKEN?.trim();
-      if (token) {
-        const verRes = await fetch(`${baseUrl}/api/v1/version`, {
-          method: 'GET',
-          headers: { Authorization: `token ${token}` },
-          signal: AbortSignal.timeout(3000),
-        }).catch(() => null);
-        if (verRes && verRes.ok) {
-          const verJson = (await verRes.json().catch(() => ({}))) as { version?: string };
-          version = verJson.version ?? null;
-        }
+      const rawToken = process.env.GITEA_ADMIN_TOKEN?.trim();
+      const isPlaceholder =
+        !rawToken || /^(replace[-_]|pending[-_]bootstrap|changeme|placeholder|<)/i.test(rawToken);
+      const adminUser = process.env.GITEA_ADMIN_USERNAME?.trim() || 'lms-gitea-admin';
+      const adminPass = process.env.GITEA_ADMIN_PASSWORD?.trim() || 'SmartLmsGiteaAdmin2026!';
+      const authHeader = !isPlaceholder
+        ? `token ${rawToken}`
+        : `Basic ${Buffer.from(`${adminUser}:${adminPass}`, 'utf8').toString('base64')}`;
+
+      const verRes = await fetch(`${baseUrl}/api/v1/version`, {
+        method: 'GET',
+        headers: { Authorization: authHeader },
+        signal: AbortSignal.timeout(3000),
+      }).catch(() => null);
+      if (verRes && verRes.ok) {
+        const verJson = (await verRes.json().catch(() => ({}))) as { version?: string };
+        version = verJson.version ?? null;
       }
       return {
         healthy: healthRes.ok,

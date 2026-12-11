@@ -563,13 +563,17 @@ export class AcademicCatalogService {
       process.env.GITEA_URL ??
       'http://localhost:3002'
     ).replace(/\/$/, '');
-    const token = process.env.GITEA_ADMIN_TOKEN?.trim();
-    if (!token) {
-      return;
-    }
+    const rawToken = process.env.GITEA_ADMIN_TOKEN?.trim();
+    const isPlaceholder =
+      !rawToken || /^(replace[-_]|pending[-_]bootstrap|changeme|placeholder|<)/i.test(rawToken);
+    const adminUser = process.env.GITEA_ADMIN_USERNAME?.trim() || 'lms-gitea-admin';
+    const adminPass = process.env.GITEA_ADMIN_PASSWORD?.trim() || 'SmartLmsGiteaAdmin2026!';
+    const authHeader = !isPlaceholder
+      ? `token ${rawToken}`
+      : `Basic ${Buffer.from(`${adminUser}:${adminPass}`, 'utf8').toString('base64')}`;
 
     const headers = {
-      Authorization: `token ${token}`,
+      Authorization: authHeader,
       Accept: 'application/json',
       'Content-Type': 'application/json',
     };

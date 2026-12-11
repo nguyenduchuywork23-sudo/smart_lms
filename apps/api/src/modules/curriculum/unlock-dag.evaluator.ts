@@ -40,9 +40,19 @@ export interface TargetUnlockEvaluation {
 
 export function extractRuleConditions(rule: DagRuleLike): DagUnlockConditionItem[] {
   const conditions: DagUnlockConditionItem[] = [];
+  const seenKeys = new Set<string>();
+
+  const pushUnique = (item: DagUnlockConditionItem): void => {
+    const key = `${item.sourceLessonId}:${item.minWatchPercent ?? ''}:${item.minQuizScore ?? ''}`;
+    if (seenKeys.has(key)) {
+      return;
+    }
+    seenKeys.add(key);
+    conditions.push(item);
+  };
 
   if (rule.sourceLessonId) {
-    conditions.push({
+    pushUnique({
       sourceLessonId: rule.sourceLessonId,
       minWatchPercent: rule.minWatchPercent ?? null,
       minQuizScore: rule.minQuizScore ?? null,
@@ -54,7 +64,7 @@ export function extractRuleConditions(rule: DagRuleLike): DagUnlockConditionItem
       if (rawItem && typeof rawItem === 'object' && !Array.isArray(rawItem)) {
         const rec = rawItem as Record<string, unknown>;
         if (typeof rec.sourceLessonId === 'string' && rec.sourceLessonId.length > 0) {
-          conditions.push({
+          pushUnique({
             sourceLessonId: rec.sourceLessonId,
             minWatchPercent:
               typeof rec.minWatchPercent === 'number' ? rec.minWatchPercent : null,

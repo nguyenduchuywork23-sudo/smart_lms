@@ -55,41 +55,49 @@ export function TotpSetupCard(): React.ReactElement {
     defaultValues: { code: '' },
   });
 
-  React.useEffect(() => {
-    let mounted = true;
-    const initSetup = async (): Promise<void> => {
-      setLoadingSetup(true);
-      setErrorMsg(null);
-      try {
-        const res = await apiClientRequest<ApiSchemas['TotpSetupResponseDto']>(
-          '/auth/2fa/setup',
-          {
-            method: 'POST',
-            body: {},
-            skipAutoRefresh: true,
-          },
-        );
-        if (mounted) {
-          setSetupData(res);
-        }
-      } catch (err: unknown) {
-        if (mounted) {
-          setErrorMsg(
-            err instanceof ClientApiError
-              ? err.message
-              : 'Failed to initialize TOTP 2FA secret.',
-          );
-        }
-      } finally {
-        if (mounted) setLoadingSetup(false);
-      }
-    };
+  const setupInitiatedRef = React.useRef<boolean>(false);
+  const isMountedRef = React.useRef<boolean>(true);
 
-    void initSetup();
-    return () => {
-      mounted = false;
-    };
+  const initSetup = React.useCallback(async (): Promise<void> => {
+    setLoadingSetup(true);
+    setErrorMsg(null);
+    try {
+      const res = await apiClientRequest<ApiSchemas['TotpSetupResponseDto']>(
+        '/auth/2fa/setup',
+        {
+          method: 'POST',
+          body: {},
+          skipAutoRefresh: true,
+        },
+      );
+      if (isMountedRef.current) {
+        setSetupData(res);
+      }
+    } catch (err: unknown) {
+      if (isMountedRef.current) {
+        setErrorMsg(
+          err instanceof ClientApiError
+            ? err.message
+            : 'Failed to initialize TOTP 2FA secret.',
+        );
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setLoadingSetup(false);
+      }
+    }
   }, []);
+
+  React.useEffect(() => {
+    isMountedRef.current = true;
+    if (!setupInitiatedRef.current) {
+      setupInitiatedRef.current = true;
+      void initSetup();
+    }
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, [initSetup]);
 
   const onEnableSubmit = async (values: TotpCodeInput): Promise<void> => {
     setErrorMsg(null);
@@ -171,9 +179,20 @@ export function TotpSetupCard(): React.ReactElement {
         <div
           role="alert"
           data-testid="totp-setup-error"
-          className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
+          className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
         >
-          {errorMsg}
+          <span>{errorMsg}</span>
+          {!setupData && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="totp-retry-setup-btn"
+              onClick={() => void initSetup()}
+            >
+              Retry
+            </Button>
+          )}
         </div>
       )}
 
