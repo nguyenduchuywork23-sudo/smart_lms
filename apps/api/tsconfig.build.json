@@ -3,6 +3,7 @@
   "compilerOptions": {
     "rootDir": "./src",
     "outDir": "./dist",
+    "incremental": false,
     "paths": {}
   },
   "include": ["src/**/*.ts"],

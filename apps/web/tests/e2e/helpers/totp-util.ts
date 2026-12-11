@@ -1,5 +1,8 @@
 import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
+import type { Locator, Page } from '@playwright/test';
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 
@@ -46,11 +49,74 @@ export function computeRfc6238Totp(base32Secret: string, timestampMs = Date.now(
   return String(otp).padStart(6, '0');
 }
 
+const TOTP_USED_FILE = path.join(os.tmpdir(), 'smart-lms-playwright-totp-used.json');
+
+interface UsedTotpEntry {
+  steps: number[];
+  ts: number;
+}
+
+function readUsedTotpSteps(nowMs: number): Record<string, UsedTotpEntry> {
+  try {
+    if (!fs.existsSync(TOTP_USED_FILE)) return {};
+    const raw = JSON.parse(fs.readFileSync(TOTP_USED_FILE, 'utf8')) as Record<string, UsedTotpEntry>;
+    const pruned: Record<string, UsedTotpEntry> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (v && Array.isArray(v.steps) && typeof v.ts === 'number' && nowMs - v.ts <= 120_000) {
+        pruned[k] = v;
+      }
+    }
+    return pruned;
+  } catch {
+    return {};
+  }
+}
+
+function writeUsedTotpSteps(data: Record<string, UsedTotpEntry>): void {
+  fs.writeFileSync(TOTP_USED_FILE, JSON.stringify(data), 'utf8');
+}
+
+/**
+ * Generates a fresh RFC 6238 TOTP code, trying unused window=1 steps (N, N+1, N-1)
+ * before waiting for the next 30s window. Persists used steps per userKey in os.tmpdir().
+ */
+export async function generateFreshRfc6238Totp(
+  base32Secret: string,
+  userKey = 'default',
+): Promise<string> {
+  const normalized = base32Secret.replace(/=+$/, '').replace(/\s+/g, '').toUpperCase();
+  let nowMs = Date.now();
+  const used = readUsedTotpSteps(nowMs);
+  const usedSteps = new Set(used[userKey]?.steps ?? []);
+  const currentStep = Math.floor(nowMs / 30_000);
+  const remainingMs = 30_000 - (nowMs % 30_000);
+
+  const candidates =
+    remainingMs >= 5_000
+      ? [currentStep, currentStep + 1, currentStep - 1]
+      : [currentStep + 1, currentStep - 1];
+
+  let chosenStep = candidates.find((s) => !usedSteps.has(s));
+
+  if (chosenStep === undefined) {
+    const waitMs = remainingMs + 500;
+    await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
+    nowMs = Date.now();
+    chosenStep = Math.floor(nowMs / 30_000);
+  }
+
+  usedSteps.add(chosenStep);
+  used[userKey] = { steps: Array.from(usedSteps), ts: nowMs };
+  writeUsedTotpSteps(used);
+  return computeRfc6238Totp(normalized, chosenStep * 30_000);
+}
+
 export const ARTIFACT_SCREENSHOT_DIR =
   process.env.SWARM_SCREENSHOT_DIR ??
-  'C:\\Users\\Nguye\\.gemini\\antigravity\\brain\\07b4ffc0-0bd0-43b5-b824-7f176da4a01d';
+  path.join(os.tmpdir(), 'smart-lms-playwright-screenshots');
 
 export function screenshotFilePath(fileName: string): string {
+  fs.mkdirSync(ARTIFACT_SCREENSHOT_DIR, { recursive: true });
   return path.join(ARTIFACT_SCREENSHOT_DIR, fileName);
 }
 
@@ -58,3 +124,29 @@ export const API_BASE_URL =
   process.env.PLAYWRIGHT_API_URL ?? 'http://localhost:4000/api/v1';
 
 export const SHARED_SEED_PASSWORD = 'SmartLms@2026!';
+
+/**
+ * Tracks /auth/2fa/setup responses on a Playwright page (handling React StrictMode
+ * double-invocation in dev) and returns the secret from the FINAL setup response.
+ */
+export function trackFinal2faSetupSecret(page: Page): {
+  getSecret: (fallbackLocator: Locator) => Promise<string>;
+} {
+  let lastSetupSecret = '';
+  page.on('response', async (res) => {
+    if (res.url().includes('/auth/2fa/setup') && res.ok()) {
+      try {
+        const body = (await res.json()) as { secret?: string };
+        if (body.secret) lastSetupSecret = body.secret;
+      } catch {
+        // ignore non-json
+      }
+    }
+  });
+  return {
+    getSecret: async (fallbackLocator: Locator) => {
+      await page.waitForLoadState('networkidle');
+      return lastSetupSecret || (await fallbackLocator.innerText()).trim();
+    },
+  };
+}

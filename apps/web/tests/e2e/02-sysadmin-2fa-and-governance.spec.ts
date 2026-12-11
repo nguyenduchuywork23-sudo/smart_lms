@@ -1,12 +1,14 @@
 import { expect, test } from '@playwright/test';
 import {
-  computeRfc6238Totp,
+  generateFreshRfc6238Totp,
   screenshotFilePath,
   SHARED_SEED_PASSWORD,
+  trackFinal2faSetupSecret,
 } from './helpers/totp-util';
 import { reset2faForPlaywrightOnboarding } from './helpers/db-e2e-setup';
 
 test.describe('US-007 & US-010..US-013: SysAdmin Mandatory 2FA Onboarding, Settings, Queues, Audit & Maintenance', () => {
+  test.setTimeout(120_000);
   test.beforeAll(async () => {
     await reset2faForPlaywrightOnboarding('sysadmin@lms.edu');
   });
@@ -15,6 +17,7 @@ test.describe('US-007 & US-010..US-013: SysAdmin Mandatory 2FA Onboarding, Setti
     browser,
     page,
   }) => {
+    const setupTracker = trackFinal2faSetupSecret(page);
     await page.goto('/login');
     await page.getByTestId('login-email-input').fill('sysadmin@lms.edu');
     await page.getByTestId('login-password-input').fill(SHARED_SEED_PASSWORD);
@@ -32,8 +35,8 @@ test.describe('US-007 & US-010..US-013: SysAdmin Mandatory 2FA Onboarding, Setti
         fullPage: true,
       });
 
-      const rawSecret = (await secretEl.innerText()).trim();
-      const otpCode = computeRfc6238Totp(rawSecret);
+      const rawSecret = await setupTracker.getSecret(secretEl);
+      const otpCode = await generateFreshRfc6238Totp(rawSecret, 'sysadmin@lms.edu');
 
       await page.getByTestId('totp-setup-code-input').fill(otpCode);
       await page.getByTestId('totp-enable-submit-btn').click();

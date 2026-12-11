@@ -10,10 +10,247 @@ import {
   UserStatus,
 } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
+import * as crypto from 'crypto';
 
 const prisma = new PrismaClient();
 
 export const DEFAULT_SEED_PASSWORD = 'SmartLms@2026!';
+
+function isPlaceholderGiteaSeedToken(raw: string | null | undefined): boolean {
+  if (!raw) {
+    return true;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return true;
+  }
+  return /^(replace[-_]|pending[-_]bootstrap|changeme|placeholder|<)/i.test(trimmed);
+}
+
+async function resolveAndBootstrapGiteaBestEffort(
+  userSpecs: ReadonlyArray<{
+    readonly email: string;
+    readonly fullName: string;
+    readonly giteaUsername: string | null;
+  }>,
+  existingDbToken: string | null,
+): Promise<string> {
+  const giteaUrl = (
+    process.env.GITEA_INTERNAL_URL ??
+    process.env.GITEA_URL ??
+    'http://localhost:3002'
+  ).replace(/\/+$/, '');
+  const adminUser = process.env.GITEA_ADMIN_USERNAME?.trim() || 'lms-gitea-admin';
+  const adminPass = process.env.GITEA_ADMIN_PASSWORD?.trim() || 'SmartLmsGiteaAdmin2026!';
+  const basicAuth = `Basic ${Buffer.from(`${adminUser}:${adminPass}`, 'utf8').toString('base64')}`;
+
+  const envToken = process.env.GITEA_ADMIN_TOKEN?.trim() ?? '';
+  let resolvedToken = !isPlaceholderGiteaSeedToken(envToken)
+    ? envToken
+    : !isPlaceholderGiteaSeedToken(existingDbToken)
+      ? (existingDbToken ?? '')
+      : '';
+
+  try {
+    const health = await fetch(`${giteaUrl}/api/healthz`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!health.ok) {
+      return resolvedToken || 'pending_bootstrap';
+    }
+
+    if (!resolvedToken) {
+      const tokenResp = await fetch(
+        `${giteaUrl}/api/v1/users/${encodeURIComponent(adminUser)}/tokens`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: basicAuth,
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            name: `smart-lms-seed-${Date.now()}-${crypto.randomBytes(2).toString('hex')}`,
+            scopes: ['all'],
+          }),
+          signal: AbortSignal.timeout(5000),
+        },
+      );
+      if (tokenResp.ok) {
+        const tokenJson = (await tokenResp.json()) as { sha1?: string };
+        if (tokenJson.sha1 && !isPlaceholderGiteaSeedToken(tokenJson.sha1)) {
+          resolvedToken = tokenJson.sha1.trim();
+        }
+      }
+    }
+
+    const authHeader = resolvedToken ? `token ${resolvedToken}` : basicAuth;
+    const headers: Record<string, string> = {
+      Authorization: authHeader,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    };
+
+    const orgSpecs: ReadonlyArray<{
+      readonly username: string;
+      readonly fullName: string;
+      readonly visibility: 'public' | 'private';
+    }> = [
+      {
+        username: 'lms-templates',
+        fullName: 'Smart LMS Starter Templates',
+        visibility: 'public',
+      },
+      {
+        username: '2026f-cs301-01',
+        fullName: 'CS301-01 Distributed Systems (Fall 2026)',
+        visibility: 'private',
+      },
+    ];
+
+    for (const org of orgSpecs) {
+      const checkOrg = await fetch(`${giteaUrl}/api/v1/orgs/${org.username}`, {
+        method: 'GET',
+        headers,
+        signal: AbortSignal.timeout(5000),
+      });
+      if (checkOrg.status === 404) {
+        await fetch(`${giteaUrl}/api/v1/orgs`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            username: org.username,
+            full_name: org.fullName,
+            visibility: org.visibility,
+            repo_admin_change_team_access: true,
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+      }
+    }
+
+    const repoCheck = await fetch(`${giteaUrl}/api/v1/repos/lms-templates/cs301-starter`, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(5000),
+    });
+    if (repoCheck.status === 404) {
+      await fetch(`${giteaUrl}/api/v1/orgs/lms-templates/repos`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          name: 'cs301-starter',
+          description: 'CS301 Distributed Systems Node.js Starter Template',
+          private: false,
+          auto_init: true,
+          default_branch: 'main',
+          template: true,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+    }
+
+    await fetch(`${giteaUrl}/api/v1/repos/lms-templates/cs301-starter`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        template: true,
+        default_branch: 'main',
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+
+    const starterFiles: ReadonlyArray<{ readonly path: string; readonly content: string }> = [
+      {
+        path: 'index.js',
+        content: 'function sum(a, b) {\n  return a + b;\n}\n\nmodule.exports = { sum };\n',
+      },
+      {
+        path: 'test.js',
+        content:
+          'const assert = require("node:assert/strict");\nconst { sum } = require("./index");\nassert.equal(sum(2, 3), 5);\nconsole.log("STARTER_SELF_CHECK_OK");\n',
+      },
+      {
+        path: 'package.json',
+        content: JSON.stringify(
+          {
+            name: 'cs301-starter',
+            version: '1.0.0',
+            main: 'index.js',
+            scripts: { test: 'node test.js' },
+          },
+          null,
+          2,
+        ),
+      },
+      {
+        path: 'README.md',
+        content: '# CS301 Starter Workspace\n\nImplement `sum(a, b)` in `index.js`.\n',
+      },
+    ];
+
+    for (const file of starterFiles) {
+      const fileCheck = await fetch(
+        `${giteaUrl}/api/v1/repos/lms-templates/cs301-starter/contents/${file.path}?ref=main`,
+        {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(5000),
+        },
+      );
+      if (fileCheck.status === 404) {
+        await fetch(
+          `${giteaUrl}/api/v1/repos/lms-templates/cs301-starter/contents/${file.path}`,
+          {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              message: `chore: seed starter ${file.path}`,
+              content: Buffer.from(file.content, 'utf8').toString('base64'),
+              branch: 'main',
+            }),
+            signal: AbortSignal.timeout(5000),
+          },
+        );
+      }
+    }
+
+    const seedPass = process.env.LMS_SEED_PASSWORD?.trim() || DEFAULT_SEED_PASSWORD;
+    for (const u of userSpecs) {
+      if (!u.giteaUsername) {
+        continue;
+      }
+      const userCheck = await fetch(
+        `${giteaUrl}/api/v1/users/${encodeURIComponent(u.giteaUsername)}`,
+        {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(5000),
+        },
+      );
+      if (userCheck.status === 404) {
+        await fetch(`${giteaUrl}/api/v1/admin/users`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            username: u.giteaUsername,
+            email: u.email,
+            full_name: u.fullName,
+            password: seedPass,
+            must_change_password: false,
+            visibility: 'public',
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+      }
+    }
+  } catch {
+    // Best-effort Gitea bootstrap during DB seed when Gitea container is offline
+  }
+
+  return resolvedToken || 'pending_bootstrap';
+}
 
 interface SeedUserSpec {
   email: string;
@@ -105,6 +342,29 @@ async function main(): Promise<void> {
     throw new Error('Failed to seed sysadmin@lms.edu');
   }
 
+  const existingGiteaSetting = await prisma.systemSetting.findUnique({
+    where: { key: 'gitea.adminToken' },
+    select: { valueJson: true },
+  });
+  let existingDbGiteaToken: string | null = null;
+  if (typeof existingGiteaSetting?.valueJson === 'string') {
+    existingDbGiteaToken = existingGiteaSetting.valueJson;
+  } else if (
+    existingGiteaSetting?.valueJson &&
+    typeof existingGiteaSetting.valueJson === 'object' &&
+    !Array.isArray(existingGiteaSetting.valueJson)
+  ) {
+    const rec = existingGiteaSetting.valueJson as Record<string, unknown>;
+    if (typeof rec.token === 'string') {
+      existingDbGiteaToken = rec.token;
+    }
+  }
+
+  const resolvedSeedGiteaToken = await resolveAndBootstrapGiteaBestEffort(
+    userSpecs,
+    existingDbGiteaToken,
+  );
+
   const defaultSettings: SeedSettingSpec[] = [
     {
       key: 'storage.maxUploadSizeMb',
@@ -158,7 +418,7 @@ async function main(): Promise<void> {
       key: 'gitea.adminToken',
       category: SettingCategory.GITEA,
       valueJson: {
-        token: process.env.GITEA_ADMIN_TOKEN ?? 'pending_bootstrap',
+        token: resolvedSeedGiteaToken,
       },
       isSecret: true,
       description: 'Gitea administrative API access token for repository provisioning.',

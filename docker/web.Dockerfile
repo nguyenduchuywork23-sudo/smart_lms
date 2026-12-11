@@ -26,6 +26,7 @@ COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/shared ./packages/shared
 COPY apps/web ./apps/web
 
+RUN rm -rf node_modules/@smart-lms/shared && mkdir -p node_modules/@smart-lms && ln -s ../../packages/shared node_modules/@smart-lms/shared
 RUN npm run build --workspace=@smart-lms/shared
 RUN npm run build --workspace=@smart-lms/web
 RUN mkdir -p /app/apps/web/public
@@ -40,6 +41,9 @@ ENV PORT=3000
 ENV HOSTNAME=0.0.0.0
 
 COPY --from=builder /app/apps/web/.next/standalone ./
+COPY --from=builder /app/packages/shared/package.json ./packages/shared/package.json
+COPY --from=builder /app/packages/shared/dist ./packages/shared/dist
+RUN if [ -d node_modules ]; then rm -rf node_modules/@smart-lms/shared && mkdir -p node_modules/@smart-lms && ln -s ../../packages/shared node_modules/@smart-lms/shared; fi
 COPY --from=builder /app/apps/web/.next/static ./apps/web/.next/static
 COPY --from=builder /app/apps/web/public ./apps/web/public
 

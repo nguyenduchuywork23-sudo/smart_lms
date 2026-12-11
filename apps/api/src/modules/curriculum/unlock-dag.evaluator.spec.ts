@@ -2,6 +2,7 @@ import { LogicOperator, UnlockTargetType } from '@smart-lms/shared';
 import {
   detectUnlockDagCycle,
   evaluateRulesWithDiagnostics,
+  extractRuleConditions,
 } from './unlock-dag.evaluator';
 
 describe('unlock-dag.evaluator (US-019 Cycle-Safe DAG & Prerequisite Evaluation)', () => {
@@ -170,5 +171,37 @@ describe('unlock-dag.evaluator (US-019 Cycle-Safe DAG & Prerequisite Evaluation)
 
     expect(orEval.isUnlocked).toBe(true);
     expect(orEval.unmetPrerequisites).toHaveLength(0);
+  });
+
+  it('deduplicates conditions when both top-level sourceLessonId and conditionsJson include Condition #1', () => {
+    const ruleWithDuplicateCond1 = {
+      id: 'rule-dup',
+      targetType: UnlockTargetType.ASSIGNMENT,
+      targetAssignmentId: '99999999-9999-4999-8999-999999999999',
+      sourceLessonId: L1,
+      minWatchPercent: 85,
+      minQuizScore: null,
+      ruleOperator: LogicOperator.AND,
+      conditionsJson: [
+        { sourceLessonId: L1, minWatchPercent: 85, minQuizScore: null },
+        { sourceLessonId: L2, minWatchPercent: null, minQuizScore: 80 },
+      ],
+    };
+
+    const extracted = extractRuleConditions(ruleWithDuplicateCond1);
+    expect(extracted).toHaveLength(2);
+    expect(extracted[0]?.sourceLessonId).toBe(L1);
+    expect(extracted[1]?.sourceLessonId).toBe(L2);
+
+    const evaluation = evaluateRulesWithDiagnostics(
+      [ruleWithDuplicateCond1],
+      new Map(),
+      new Map([
+        [L1, 'Lecture 1'],
+        [L2, 'Quiz 1'],
+      ]),
+    );
+    expect(evaluation.isUnlocked).toBe(false);
+    expect(evaluation.unmetPrerequisites).toHaveLength(2);
   });
 });
