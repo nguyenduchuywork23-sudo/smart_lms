@@ -102,7 +102,7 @@ jobs:
           });
           EOF
 
-      - name: Validate bash syntax, LF line endings, SSM Document, Migration Gate & 16-Case Rollback Suite
+      - name: Validate bash syntax, LF line endings, SSM Document, Migration Gate & 17-Case Rollback Suite
         run: |
           for script in \
             docker/gitea/bootstrap-gitea.sh \
@@ -418,18 +418,51 @@ jobs:
         run: |
           set -euo pipefail
 
-          # 1. Fail-closed active SSM command check (never re-dispatch while a command is active on EC2)
-          for active_status in Pending InProgress Delayed Cancelling; do
-            ACTIVE_CMD_JSON="$(aws ssm list-commands \
-              --instance-id "${INSTANCE_ID}" \
-              --filters "key=Status,value=${active_status}" \
-              --output json)"
-            ACTIVE_CMD_ID="$(printf '%s' "${ACTIVE_CMD_JSON}" | jq -r '.Commands[0].CommandId // empty')"
-            if [ -n "${ACTIVE_CMD_ID}" ]; then
-              echo "::error::Active SSM command ${ACTIVE_CMD_ID} (Status=${active_status}) is still active on ${INSTANCE_ID}. Refusing concurrent deployment dispatch."
-              exit 1
-            fi
-          done
+          # 1. Fail-closed region-wide active SSM command guard (ap-southeast-2 Sydney)
+          #    AWS SSM ListCommands forbids combining --instance-id with Status=Pending and rejects
+          #    Delayed/Cancelling on Status; query region-wide Status=Pending + ExecutionStage=Executing.
+          # --- BEGIN_ACTIVE_SSM_COMMAND_GUARD ---
+          PENDING_CMDS_JSON=""
+          if ! PENDING_CMDS_JSON="$(AWS_MAX_ATTEMPTS=1 aws ssm list-commands \
+            --filters "key=Status,value=Pending" \
+            --cli-connect-timeout 5 \
+            --cli-read-timeout 15 \
+            --output json)"; then
+            echo "::error::Fail-closed: aws ssm list-commands (key=Status,value=Pending) failed."
+            exit 1
+          fi
+          if ! printf '%s' "${PENDING_CMDS_JSON}" | jq -e 'type == "object" and (.Commands | type == "array")' >/dev/null; then
+            echo "::error::Fail-closed: invalid JSON payload from aws ssm list-commands (Status=Pending)."
+            exit 1
+          fi
+
+          EXECUTING_CMDS_JSON=""
+          if ! EXECUTING_CMDS_JSON="$(AWS_MAX_ATTEMPTS=1 aws ssm list-commands \
+            --filters "key=ExecutionStage,value=Executing" \
+            --cli-connect-timeout 5 \
+            --cli-read-timeout 15 \
+            --output json)"; then
+            echo "::error::Fail-closed: aws ssm list-commands (key=ExecutionStage,value=Executing) failed."
+            exit 1
+          fi
+          if ! printf '%s' "${EXECUTING_CMDS_JSON}" | jq -e 'type == "object" and (.Commands | type == "array")' >/dev/null; then
+            echo "::error::Fail-closed: invalid JSON payload from aws ssm list-commands (ExecutionStage=Executing)."
+            exit 1
+          fi
+
+          ACTIVE_CMDS_REPORT="$(jq -rn \
+            --argjson pending "${PENDING_CMDS_JSON}" \
+            --argjson executing "${EXECUTING_CMDS_JSON}" \
+            '([($pending.Commands // []), ($executing.Commands // [])] | add | unique_by(.CommandId)) as $cmds
+             | if ($cmds | length) == 0 then ""
+               else ($cmds | map("\(.CommandId) [doc=\(.DocumentName // "unknown"), status=\(.Status // "unknown"), details=\(.StatusDetails // "unknown"), instances=\((.InstanceIds // []) | join(","))]") | join("; "))
+               end')"
+          if [ -n "${ACTIVE_CMDS_REPORT}" ]; then
+            echo "::error::Active SSM command(s) detected in region ${AWS_REGION:-ap-southeast-2} (${ACTIVE_CMDS_REPORT}). Refusing concurrent deployment dispatch."
+            exit 1
+          fi
+          echo "Active SSM command guard OK: 0 Pending or Executing commands in region ${AWS_REGION:-ap-southeast-2}."
+          # --- END_ACTIVE_SSM_COMMAND_GUARD ---
 
           API_DIGEST=""
           WEB_DIGEST=""

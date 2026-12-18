@@ -1191,7 +1191,7 @@ echo "  -> Case 13 PASSED"
 # ==============================================================================
 # CASE 14: Programmatic Timeout Hierarchy & Non-Concurrent SSM Dispatch Audit
 # ==============================================================================
-echo "=== [Case 14/16] Programmatic audit of ssm-deploy-document.json & ci-cd.yml timeout hierarchy (180 + 2400 + 240 <= 2880; 2880 + 300 <= 3480) & active-command guard ==="
+echo "=== [Case 14/17] Programmatic audit of ssm-deploy-document.json & ci-cd.yml timeout hierarchy (180 + 2400 + 240 <= 2880; 2880 + 300 <= 3480) & region-wide list-commands guard ==="
 node - "$(to_node_path "${SSM_DOC_JSON}")" "$(to_node_path "${WORKFLOW_YML}")" <<'EOF'
 const fs = require('node:fs');
 const assert = require('node:assert/strict');
@@ -1244,11 +1244,42 @@ assert.ok(
   'aws ssm send-command must enforce AWS_MAX_ATTEMPTS=1 to prevent retry double-dispatch',
 );
 
-const listIdx = cdJob.indexOf('aws ssm list-commands');
+const guardBeginMarker = '# --- BEGIN_ACTIVE_SSM_COMMAND_GUARD ---';
+const guardEndMarker = '# --- END_ACTIVE_SSM_COMMAND_GUARD ---';
+const guardBeginIdx = cdJob.indexOf(guardBeginMarker);
+const guardEndIdx = cdJob.indexOf(guardEndMarker);
 const sendIdx = cdJob.indexOf('aws ssm send-command');
-assert.ok(listIdx > 0 && listIdx < sendIdx, 'aws ssm list-commands active-command guard must run BEFORE aws ssm send-command');
-for (const status of ['Pending', 'InProgress', 'Delayed', 'Cancelling']) {
-  assert.ok(cdJob.includes(status), `Active-command guard must check SSM status '${status}'`);
+assert.ok(
+  guardBeginIdx > 0 && guardEndIdx > guardBeginIdx && guardEndIdx < sendIdx,
+  'Active SSM command guard block must appear BEFORE aws ssm send-command',
+);
+
+const guardBlock = cdJob.slice(guardBeginIdx, guardEndIdx);
+const listMatches = guardBlock.match(/AWS_MAX_ATTEMPTS=1\s+aws\s+ssm\s+list-commands/g) || [];
+assert.equal(
+  listMatches.length,
+  2,
+  'Active SSM command guard must run 2 AWS_MAX_ATTEMPTS=1 aws ssm list-commands queries',
+);
+assert.ok(
+  guardBlock.includes('key=Status,value=Pending'),
+  'Active SSM command guard must query key=Status,value=Pending',
+);
+assert.ok(
+  guardBlock.includes('key=ExecutionStage,value=Executing'),
+  'Active SSM command guard must query key=ExecutionStage,value=Executing',
+);
+assert.equal(
+  /--instance-ids?\b/.test(guardBlock),
+  false,
+  'aws ssm list-commands must NEVER pass --instance-id or --instance-ids',
+);
+for (const forbiddenFilter of ['Delayed', 'Cancelling']) {
+  assert.equal(
+    guardBlock.includes(forbiddenFilter),
+    false,
+    `Active-command guard must NEVER pass invalid ListCommands filter '${forbiddenFilter}'`,
+  );
 }
 EOF
 echo "  -> Case 14 PASSED"
@@ -1343,5 +1374,245 @@ bash "${MIGRATION_CHECK_SCRIPT}" --file "${FX16}/true_top_approved.sql" >/dev/nu
 bash "${MIGRATION_CHECK_SCRIPT}" --file "${FX16}/safe_additive_do.sql" >/dev/null
 echo "  -> Case 16 PASSED"
 
+# ==============================================================================
+# CASE 17: Executable Behavioural Test of Extracted Active SSM Command Guard
+# ==============================================================================
+echo "=== [Case 17/17] Executable behavioural test of extracted ci-cd.yml active SSM command guard against strict mock AWS CLI ==="
+FX17="${SUITES_TMP}/case17_ssm_guard"
+mkdir -p "${FX17}/bin"
+GUARD_SCRIPT_17="${FX17}/extracted-active-ssm-guard.sh"
+
+node - "$(to_node_path "${WORKFLOW_YML}")" "$(to_node_path "${GUARD_SCRIPT_17}")" <<'EOF'
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+
+const wf = fs.readFileSync(process.argv[2], 'utf8');
+const lines = wf.split('\n');
+const beginIdx = lines.findIndex((l) => l.includes('# --- BEGIN_ACTIVE_SSM_COMMAND_GUARD ---'));
+const endIdx = lines.findIndex((l) => l.includes('# --- END_ACTIVE_SSM_COMMAND_GUARD ---'));
+assert.ok(beginIdx >= 0 && endIdx > beginIdx, 'Guard markers not found in ci-cd.yml');
+
+const body = lines
+  .slice(beginIdx + 1, endIdx)
+  .map((l) => l.replace(/^ {10}/, ''))
+  .join('\n');
+
+fs.writeFileSync(
+  process.argv[3],
+  '#!/usr/bin/env bash\nset -euo pipefail\n' + body + '\n',
+  'utf8',
+);
+EOF
+chmod +x "${GUARD_SCRIPT_17}"
+
+# Provide a lightweight Node-backed `jq` shim ONLY on developer hosts without native `jq` (Ubuntu CI uses /usr/bin/jq)
+if ! command -v jq >/dev/null 2>&1; then
+  cat > "${FX17}/bin/jq-shim.js" <<'NODE_JQ'
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+let flagE = false;
+const argJson = {};
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === '-e') {
+    flagE = true;
+  } else if (args[i] === '-rn' || args[i] === '-r' || args[i] === '-n') {
+    // flags
+  } else if (args[i] === '--argjson') {
+    argJson[args[i + 1]] = JSON.parse(args[i + 2]);
+    i += 2;
+  }
+}
+if (flagE) {
+  try {
+    const raw = fs.readFileSync(0, 'utf8');
+    const parsed = JSON.parse(raw);
+    const ok =
+      parsed !== null &&
+      typeof parsed === 'object' &&
+      !Array.isArray(parsed) &&
+      Array.isArray(parsed.Commands);
+    process.stdout.write(String(ok) + '\n');
+    process.exit(ok ? 0 : 1);
+  } catch {
+    process.exit(4);
+  }
+}
+const pending = Array.isArray(argJson.pending?.Commands) ? argJson.pending.Commands : [];
+const executing = Array.isArray(argJson.executing?.Commands) ? argJson.executing.Commands : [];
+const seen = new Map();
+for (const item of [...pending, ...executing]) {
+  if (item && !seen.has(item.CommandId)) {
+    seen.set(item.CommandId, item);
+  }
+}
+const cmds = Array.from(seen.values()).sort((a, b) =>
+  String(a.CommandId).localeCompare(String(b.CommandId)),
+);
+if (cmds.length === 0) {
+  process.stdout.write('\n');
+} else {
+  const report = cmds
+    .map(
+      (c) =>
+        `${c.CommandId} [doc=${c.DocumentName ?? 'unknown'}, status=${c.Status ?? 'unknown'}, details=${c.StatusDetails ?? 'unknown'}, instances=${(c.InstanceIds ?? []).join(',')}]`,
+    )
+    .join('; ');
+  process.stdout.write(report + '\n');
+}
+NODE_JQ
+  cat > "${FX17}/bin/jq" <<EOF
+#!/usr/bin/env bash
+exec node "$(to_node_path "${FX17}/bin/jq-shim.js")" "\$@"
+EOF
+  chmod +x "${FX17}/bin/jq"
+fi
+
+# Strict mock `aws` CLI rejecting `--instance-id`, missing `AWS_MAX_ATTEMPTS=1`, and invalid ListCommands filters
+cat > "${FX17}/bin/aws" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${AWS_MAX_ATTEMPTS:-}" != "1" ]]; then
+  echo "MockAWS Error: expected AWS_MAX_ATTEMPTS=1, got '${AWS_MAX_ATTEMPTS:-}'" >&2
+  exit 252
+fi
+
+if [[ "${1:-}" != "ssm" || "${2:-}" != "list-commands" ]]; then
+  echo "MockAWS Error: unexpected command '$*'" >&2
+  exit 253
+fi
+shift 2
+
+filter_val=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --instance-id|--instance-ids|--instance-id=*|--instance-ids=*)
+      echo "An error occurred (ValidationException) when calling the ListCommands operation: --instance-id cannot be combined with Status=Pending" >&2
+      exit 254
+      ;;
+    --filters)
+      filter_val="${2:-}"
+      shift 2
+      ;;
+    --cli-connect-timeout|--cli-read-timeout|--output)
+      shift 2
+      ;;
+    *)
+      echo "An error occurred (ValidationException) when calling the ListCommands operation: unexpected flag '$1'" >&2
+      exit 254
+      ;;
+  esac
+done
+
+case "${filter_val}" in
+  "key=Status,value=Pending")
+    rc="${MOCK_PENDING_EXIT:-0}"
+    if [[ "${rc}" -ne 0 ]]; then
+      echo "An error occurred (ThrottlingException) when calling the ListCommands operation" >&2
+      exit "${rc}"
+    fi
+    cat "${MOCK_PENDING_FILE}"
+    ;;
+  "key=ExecutionStage,value=Executing")
+    rc="${MOCK_EXECUTING_EXIT:-0}"
+    if [[ "${rc}" -ne 0 ]]; then
+      echo "An error occurred (InternalServerError) when calling the ListCommands operation" >&2
+      exit "${rc}"
+    fi
+    cat "${MOCK_EXECUTING_FILE}"
+    ;;
+  *)
+    echo "An error occurred (ValidationException) when calling the ListCommands operation: invalid filter '${filter_val}'" >&2
+    exit 254
+    ;;
+esac
+EOF
+chmod +x "${FX17}/bin/aws"
+
+echo '{"Commands":[]}' > "${FX17}/empty.json"
+cat > "${FX17}/pending_multi.json" <<'EOF'
+{
+  "Commands": [
+    {
+      "CommandId": "11111111-aaaa-4bbb-8ccc-111111111111",
+      "DocumentName": "SmartLMS-Production-Deploy",
+      "Status": "Pending",
+      "StatusDetails": "Pending",
+      "InstanceIds": ["i-0123456789abcdef0"]
+    },
+    {
+      "CommandId": "22222222-aaaa-4bbb-8ccc-222222222222",
+      "DocumentName": "AWS-UpdateSSMAgent",
+      "Status": "Pending",
+      "StatusDetails": "Delayed",
+      "InstanceIds": []
+    }
+  ]
+}
+EOF
+cat > "${FX17}/executing_region.json" <<'EOF'
+{
+  "Commands": [
+    {
+      "CommandId": "33333333-dddd-4eee-8fff-333333333333",
+      "DocumentName": "SmartLMS-Production-Deploy",
+      "Status": "InProgress",
+      "StatusDetails": "Cancelling",
+      "InstanceIds": []
+    }
+  ]
+}
+EOF
+echo '{}' > "${FX17}/malformed_no_commands.json"
+
+# (17a) Both queries return {"Commands":[]} -> exits 0
+env PATH="${FX17}/bin:${PATH}" AWS_REGION="ap-southeast-2" \
+  MOCK_PENDING_FILE="${FX17}/empty.json" \
+  MOCK_EXECUTING_FILE="${FX17}/empty.json" \
+  bash "${GUARD_SCRIPT_17}" > "${FX17}/17a.out" 2>&1
+assert_contains "${FX17}/17a.out" "Active SSM command guard OK: 0 Pending or Executing commands in region ap-southeast-2." "Case 17a: passes when 0 active commands exist"
+
+# (17b) Pending returns multi-item .Commands array -> fails closed & reports all active CommandIds
+if env PATH="${FX17}/bin:${PATH}" AWS_REGION="ap-southeast-2" \
+  MOCK_PENDING_FILE="${FX17}/pending_multi.json" \
+  MOCK_EXECUTING_FILE="${FX17}/empty.json" \
+  bash "${GUARD_SCRIPT_17}" > "${FX17}/17b.out" 2>&1; then
+  echo "[TEST FAIL] Case 17b: guard must fail closed when Status=Pending returns active commands!" >&2
+  exit 1
+fi
+assert_contains "${FX17}/17b.out" "11111111-aaaa-4bbb-8ccc-111111111111" "Case 17b: reports first pending CommandId"
+assert_contains "${FX17}/17b.out" "22222222-aaaa-4bbb-8ccc-222222222222" "Case 17b: reports second pending CommandId across full .Commands array"
+
+# (17c) ExecutionStage=Executing returns command (even with empty InstanceIds: []) -> fails closed
+if env PATH="${FX17}/bin:${PATH}" AWS_REGION="ap-southeast-2" \
+  MOCK_PENDING_FILE="${FX17}/empty.json" \
+  MOCK_EXECUTING_FILE="${FX17}/executing_region.json" \
+  bash "${GUARD_SCRIPT_17}" > "${FX17}/17c.out" 2>&1; then
+  echo "[TEST FAIL] Case 17c: guard must fail closed when ExecutionStage=Executing returns an active command!" >&2
+  exit 1
+fi
+assert_contains "${FX17}/17c.out" "33333333-dddd-4eee-8fff-333333333333" "Case 17c: reports region-wide executing CommandId"
+
+# (17d) AWS API error (exit 254) OR malformed JSON ({}) -> fails closed
+if env PATH="${FX17}/bin:${PATH}" AWS_REGION="ap-southeast-2" \
+  MOCK_PENDING_EXIT="254" \
+  MOCK_PENDING_FILE="${FX17}/empty.json" \
+  MOCK_EXECUTING_FILE="${FX17}/empty.json" \
+  bash "${GUARD_SCRIPT_17}" > "${FX17}/17d_api_err.out" 2>&1; then
+  echo "[TEST FAIL] Case 17d-1: guard must fail closed on aws ssm list-commands API error!" >&2
+  exit 1
+fi
+assert_contains "${FX17}/17d_api_err.out" "Fail-closed: aws ssm list-commands (key=Status,value=Pending) failed." "Case 17d-1: logs fail-closed API error"
+
+if env PATH="${FX17}/bin:${PATH}" AWS_REGION="ap-southeast-2" \
+  MOCK_PENDING_FILE="${FX17}/empty.json" \
+  MOCK_EXECUTING_FILE="${FX17}/malformed_no_commands.json" \
+  bash "${GUARD_SCRIPT_17}" > "${FX17}/17d_bad_json.out" 2>&1; then
+  echo "[TEST FAIL] Case 17d-2: guard must fail closed on malformed JSON missing .Commands array!" >&2
+  exit 1
+fi
+assert_contains "${FX17}/17d_bad_json.out" "Fail-closed: invalid JSON payload" "Case 17d-2: logs fail-closed JSON validation error"
+echo "  -> Case 17 PASSED"
+
 echo ""
-echo "ALL 16 DEPLOY, ROLLBACK, MIGRATION-SAFETY, DB-IDENTITY & SSM TIMEOUT TEST CASES PASSED!"
+echo "ALL 17 DEPLOY, ROLLBACK, MIGRATION-SAFETY, DB-IDENTITY & SSM ACTIVE-GUARD TEST CASES PASSED!"
