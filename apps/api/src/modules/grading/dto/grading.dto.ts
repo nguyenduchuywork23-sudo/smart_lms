@@ -257,6 +257,9 @@ export class DetailedGradeRecordResponseDto {
 
   @ApiProperty({ format: 'date-time' })
   gradedAt!: string;
+
+  @ApiProperty({ format: 'date-time' })
+  updatedAt!: string;
 }
 
 export class GradebookAssignmentColumnDto {
