@@ -17,6 +17,7 @@ import { PrismaService } from '../../prisma';
 import { TelemetryProgressSnapshot } from '../../queues/processors/curriculum-unlock.processor';
 import { evaluateRulesWithDiagnostics } from '../curriculum/unlock-dag.evaluator';
 import { GiteaApiService } from '../gitea/gitea-api.service';
+import { maskStudentSubmissionStatus } from '../submissions/submissions.service';
 import {
   AssignmentResponseDto,
   CreateAssignmentDto,
@@ -162,7 +163,16 @@ export class AssignmentsService {
               select: {
                 assignmentId: true,
                 status: true,
+                latestAttemptNumber: true,
                 effectiveDueDate: true,
+                gradeRecord: {
+                  select: { isPublished: true },
+                },
+                attempts: {
+                  orderBy: { attemptNumber: 'desc' },
+                  take: 1,
+                  select: { isLate: true },
+                },
               },
             })
           : Promise.resolve([]),
@@ -186,8 +196,14 @@ export class AssignmentsService {
       { status: SubmissionStatus; effectiveDueDate: Date | null }
     >();
     for (const sub of studentSubmissions) {
-      subMap.set(sub.assignmentId, {
+      const maskedStatus = maskStudentSubmissionStatus({
         status: sub.status as SubmissionStatus,
+        isGradePublished: Boolean(sub.gradeRecord?.isPublished),
+        latestAttemptIsLate: Boolean(sub.attempts[0]?.isLate),
+        hasAttempts: sub.latestAttemptNumber > 0 || sub.attempts.length > 0,
+      });
+      subMap.set(sub.assignmentId, {
+        status: maskedStatus,
         effectiveDueDate: sub.effectiveDueDate,
       });
     }

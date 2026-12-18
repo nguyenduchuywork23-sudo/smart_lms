@@ -22,9 +22,14 @@ import { RedisService } from '../../common';
 import { PrismaService } from '../../prisma';
 import { QueuesProducerService } from '../../queues';
 import { RubricLevelDto, RubricResponseDto } from '../assignments/dto/assignments.dto';
+import { GradeRecordResponseDto } from '../curriculum/dto/curriculum.dto';
 import { assertStudentTargetUnlocked } from '../curriculum/unlock-dag.evaluator';
 import { GiteaApiService } from '../gitea/gitea-api.service';
-import { BoundingBoxDto, InlineAnnotationResponseDto } from '../grading/dto/grading.dto';
+import {
+  BoundingBoxDto,
+  InlineAnnotationResponseDto,
+  RubricScoreBreakdownItemDto,
+} from '../grading/dto/grading.dto';
 import { StorageService } from '../storage/storage.service';
 import {
   DraftSavedResponseDto,
@@ -41,6 +46,23 @@ import {
   calculateLateSubmissionPenalty,
   sanitizeAndHashRichText,
 } from './late-penalty.calculator';
+
+export function maskStudentSubmissionStatus(params: {
+  readonly status: SubmissionStatus;
+  readonly isGradePublished: boolean;
+  readonly latestAttemptIsLate: boolean;
+  readonly hasAttempts: boolean;
+}): SubmissionStatus {
+  if (!params.isGradePublished && params.status === SubmissionStatus.GRADED) {
+    if (!params.hasAttempts) {
+      return SubmissionStatus.DRAFT;
+    }
+    return params.latestAttemptIsLate
+      ? SubmissionStatus.LATE_SUBMITTED
+      : SubmissionStatus.SUBMITTED;
+  }
+  return params.status;
+}
 
 @Injectable()
 export class SubmissionsService {
@@ -94,6 +116,14 @@ export class SubmissionsService {
         draftContentJson: draftPayload,
         draftUpdatedAt: now,
       },
+      include: {
+        gradeRecord: { select: { isPublished: true } },
+        attempts: {
+          orderBy: { attemptNumber: 'desc' },
+          take: 1,
+          select: { isLate: true },
+        },
+      },
     });
 
     await this.redisService.set(`ctx:map:submissionId:${upserted.id}`, sectionId, 600);
@@ -101,7 +131,12 @@ export class SubmissionsService {
     return {
       submissionId: upserted.id,
       assignmentId,
-      status: upserted.status as SubmissionStatus,
+      status: maskStudentSubmissionStatus({
+        status: upserted.status as SubmissionStatus,
+        isGradePublished: Boolean(upserted.gradeRecord?.isPublished),
+        latestAttemptIsLate: Boolean(upserted.attempts[0]?.isLate),
+        hasAttempts: upserted.latestAttemptNumber > 0 || upserted.attempts.length > 0,
+      }),
       latestAttemptNumber: upserted.latestAttemptNumber,
       draftContentJson: draftPayload as Record<string, unknown>,
       draftUpdatedAt: (upserted.draftUpdatedAt ?? now).toISOString(),
@@ -470,14 +505,25 @@ export class SubmissionsService {
       });
     }
 
-    const existing = await this.prisma.submission.findUnique({
-      where: {
-        assignmentId_studentId: {
-          assignmentId,
-          studentId,
+    const [existing, resolvedGiteaAccount] = await Promise.all([
+      this.prisma.submission.findUnique({
+        where: {
+          assignmentId_studentId: {
+            assignmentId,
+            studentId,
+          },
         },
-      },
-    });
+        include: {
+          gradeRecord: { select: { isPublished: true } },
+          attempts: {
+            orderBy: { attemptNumber: 'desc' },
+            take: 1,
+            select: { isLate: true },
+          },
+        },
+      }),
+      this.giteaApi.ensureCollisionFreeLmsGiteaAccount(studentId),
+    ]);
 
     if (
       existing &&
@@ -485,14 +531,28 @@ export class SubmissionsService {
       existing.giteaRepoName &&
       existing.giteaCloneUrl
     ) {
+      await this.giteaApi.ensureRepositoryWriteCollaborator(
+        existing.giteaRepoOwner,
+        existing.giteaRepoName,
+        resolvedGiteaAccount.giteaUsername,
+        resolvedGiteaAccount,
+      );
       return {
         submissionId: existing.id,
         repoOwner: existing.giteaRepoOwner,
         repoName: existing.giteaRepoName,
         cloneUrl: existing.giteaCloneUrl,
-        sshUrl: `ssh://git@localhost:2222/${existing.giteaRepoOwner}/${existing.giteaRepoName}.git`,
+        sshUrl: this.giteaApi.buildPublicSshUrl(
+          existing.giteaRepoOwner,
+          existing.giteaRepoName,
+        ),
         branch: 'main',
-        status: existing.status as SubmissionStatus,
+        status: maskStudentSubmissionStatus({
+          status: existing.status as SubmissionStatus,
+          isGradePublished: Boolean(existing.gradeRecord?.isPublished),
+          latestAttemptIsLate: Boolean(existing.attempts[0]?.isLate),
+          hasAttempts: existing.latestAttemptNumber > 0 || existing.attempts.length > 0,
+        }),
       };
     }
 
@@ -518,7 +578,7 @@ export class SubmissionsService {
       .slice(0, 36) || 'asgn';
     const studentSlug = (
       student.institutionalCode ??
-      student.giteaUsername ??
+      resolvedGiteaAccount.giteaUsername ??
       studentId.slice(0, 8)
     )
       .toLowerCase()
@@ -540,7 +600,8 @@ export class SubmissionsService {
       templateRepo: assignment.giteaTemplateRepo,
       targetOrg,
       targetRepoName,
-      studentGiteaUsername: student.giteaUsername,
+      studentGiteaUsername: resolvedGiteaAccount.giteaUsername,
+      studentGiteaIdentity: resolvedGiteaAccount,
       webhookUrl,
       webhookSecret: perRepoSecret,
     });
@@ -581,7 +642,12 @@ export class SubmissionsService {
       cloneUrl: provisioned.cloneUrl,
       sshUrl: provisioned.sshUrl,
       branch: provisioned.branch,
-      status: saved.status as SubmissionStatus,
+      status: maskStudentSubmissionStatus({
+        status: saved.status as SubmissionStatus,
+        isGradePublished: Boolean(existing?.gradeRecord?.isPublished),
+        latestAttemptIsLate: Boolean(existing?.attempts[0]?.isLate),
+        hasAttempts: saved.latestAttemptNumber > 0 || (existing?.attempts.length ?? 0) > 0,
+      }),
     };
   }
 
@@ -860,7 +926,10 @@ export class SubmissionsService {
       };
     }
 
-    const showStudentAnnotations = Boolean(submission.gradeRecord?.isPublished);
+    const isGradePublished = Boolean(submission.gradeRecord?.isPublished);
+    const referenceAttempt =
+      submission.attempts.find((a) => a.id === submission.gradeRecord?.attemptId) ??
+      submission.attempts[0];
 
     const attemptsWithUrls = await Promise.all(
       submission.attempts.map(async (a) => {
@@ -876,7 +945,7 @@ export class SubmissionsService {
         return this.toAttemptDetailDto(
           a,
           downloadUrl,
-          showStudentAnnotations ? a.annotations : [],
+          isGradePublished ? a.annotations : [],
         );
       }),
     );
@@ -885,7 +954,13 @@ export class SubmissionsService {
       id: submission.id,
       assignmentId,
       studentId,
-      status: submission.status as SubmissionStatus,
+      status: maskStudentSubmissionStatus({
+        status: submission.status as SubmissionStatus,
+        isGradePublished,
+        latestAttemptIsLate: Boolean(referenceAttempt?.isLate),
+        hasAttempts:
+          submission.attempts.length > 0 || submission.latestAttemptNumber > 0,
+      }),
       latestAttemptNumber: submission.latestAttemptNumber,
       maxAttempts: assignment.maxAttempts,
       effectiveDueDate: submission.effectiveDueDate?.toISOString() ?? null,
@@ -899,19 +974,11 @@ export class SubmissionsService {
       giteaRepoOwner: submission.giteaRepoOwner,
       giteaRepoName: submission.giteaRepoName,
       giteaCloneUrl: submission.giteaCloneUrl,
-      finalScore: submission.gradeRecord?.finalScore ?? null,
-      gradeRecord: submission.gradeRecord
-        ? {
-            id: submission.gradeRecord.id,
-            submissionId: submission.gradeRecord.submissionId,
-            attemptId: submission.gradeRecord.attemptId,
-            rawScore: submission.gradeRecord.rawScore,
-            latePenaltyApplied: submission.gradeRecord.latePenaltyApplied,
-            finalScore: submission.gradeRecord.finalScore,
-            isPublished: submission.gradeRecord.isPublished,
-            gradedAt: submission.gradeRecord.gradedAt.toISOString(),
-          }
-        : null,
+      finalScore: isGradePublished ? (submission.gradeRecord?.finalScore ?? null) : null,
+      gradeRecord:
+        isGradePublished && submission.gradeRecord
+          ? this.toGradeRecordResponseDto(submission.gradeRecord)
+          : null,
       rubric: rubricDto,
       attempts: attemptsWithUrls,
       receivedPeerReviews: submission.peerReviews.map((pr) => ({
@@ -1008,8 +1075,12 @@ export class SubmissionsService {
       throw new NotFoundException('SUBMISSION_NOT_FOUND_IN_SECTION');
     }
 
-    const showAnnotations =
-      viewerRole !== SectionRole.STUDENT || Boolean(submission.gradeRecord?.isPublished);
+    const isStudentViewer = viewerRole === SectionRole.STUDENT;
+    const isGradePublished = Boolean(submission.gradeRecord?.isPublished);
+    const canViewGrade = !isStudentViewer || isGradePublished;
+    const referenceAttempt =
+      submission.attempts.find((a) => a.id === submission.gradeRecord?.attemptId) ??
+      submission.attempts[0];
 
     const attemptsWithUrls = await Promise.all(
       submission.attempts.map(async (a) => {
@@ -1025,7 +1096,7 @@ export class SubmissionsService {
         return this.toAttemptDetailDto(
           a,
           downloadUrl,
-          showAnnotations ? a.annotations : [],
+          canViewGrade ? a.annotations : [],
         );
       }),
     );
@@ -1034,7 +1105,15 @@ export class SubmissionsService {
       id: submission.id,
       assignmentId: submission.assignmentId,
       studentId: submission.studentId,
-      status: submission.status as SubmissionStatus,
+      status: isStudentViewer
+        ? maskStudentSubmissionStatus({
+            status: submission.status as SubmissionStatus,
+            isGradePublished,
+            latestAttemptIsLate: Boolean(referenceAttempt?.isLate),
+            hasAttempts:
+              submission.attempts.length > 0 || submission.latestAttemptNumber > 0,
+          })
+        : (submission.status as SubmissionStatus),
       latestAttemptNumber: submission.latestAttemptNumber,
       maxAttempts: submission.assignment.maxAttempts,
       effectiveDueDate: submission.effectiveDueDate?.toISOString() ?? null,
@@ -1048,19 +1127,11 @@ export class SubmissionsService {
       giteaRepoOwner: submission.giteaRepoOwner,
       giteaRepoName: submission.giteaRepoName,
       giteaCloneUrl: submission.giteaCloneUrl,
-      finalScore: submission.gradeRecord?.finalScore ?? null,
-      gradeRecord: submission.gradeRecord
-        ? {
-            id: submission.gradeRecord.id,
-            submissionId: submission.gradeRecord.submissionId,
-            attemptId: submission.gradeRecord.attemptId,
-            rawScore: submission.gradeRecord.rawScore,
-            latePenaltyApplied: submission.gradeRecord.latePenaltyApplied,
-            finalScore: submission.gradeRecord.finalScore,
-            isPublished: submission.gradeRecord.isPublished,
-            gradedAt: submission.gradeRecord.gradedAt.toISOString(),
-          }
-        : null,
+      finalScore: canViewGrade ? (submission.gradeRecord?.finalScore ?? null) : null,
+      gradeRecord:
+        canViewGrade && submission.gradeRecord
+          ? this.toGradeRecordResponseDto(submission.gradeRecord)
+          : null,
       rubric: submission.assignment.rubric
         ? this.mapRubric(submission.assignment.rubric)
         : null,
@@ -1074,6 +1145,56 @@ export class SubmissionsService {
           : null,
         submittedAt: pr.submittedAt?.toISOString() ?? null,
       })),
+    };
+  }
+
+  private toGradeRecordResponseDto(gr: {
+    id: string;
+    submissionId: string;
+    attemptId: string;
+    graderId: string | null;
+    rubricBreakdownJson: Prisma.JsonValue;
+    rawScore: number;
+    latePenaltyApplied: number;
+    peerReviewScoreAvg: number | null;
+    finalScore: number;
+    feedbackMarkdown: string | null;
+    isPublished: boolean;
+    gradedAt: Date;
+    updatedAt: Date;
+  }): GradeRecordResponseDto {
+    const breakdown: RubricScoreBreakdownItemDto[] | null = Array.isArray(
+      gr.rubricBreakdownJson,
+    )
+      ? gr.rubricBreakdownJson
+          .filter(
+            (item): item is Prisma.JsonObject =>
+              Boolean(item && typeof item === 'object' && !Array.isArray(item)),
+          )
+          .filter((rec) => typeof rec.criterionId === 'string')
+          .map((rec) => ({
+            criterionId: rec.criterionId as string,
+            ...(typeof rec.levelId === 'string' ? { levelId: rec.levelId } : {}),
+            pointsAwarded:
+              typeof rec.pointsAwarded === 'number' ? rec.pointsAwarded : 0,
+            ...(typeof rec.comment === 'string' ? { comment: rec.comment } : {}),
+          }))
+      : null;
+
+    return {
+      id: gr.id,
+      submissionId: gr.submissionId,
+      attemptId: gr.attemptId,
+      graderId: gr.graderId,
+      rawScore: gr.rawScore,
+      latePenaltyApplied: gr.latePenaltyApplied,
+      peerReviewScoreAvg: gr.peerReviewScoreAvg,
+      finalScore: gr.finalScore,
+      feedbackMarkdown: gr.feedbackMarkdown,
+      rubricBreakdownJson: breakdown,
+      isPublished: gr.isPublished,
+      gradedAt: gr.gradedAt.toISOString(),
+      updatedAt: gr.updatedAt.toISOString(),
     };
   }
 

@@ -1,6 +1,7 @@
 import {
   BadGatewayException,
   BadRequestException,
+  ConflictException,
   Injectable,
   Logger,
 } from '@nestjs/common';
@@ -32,12 +33,19 @@ export interface GiteaTemplateRepoMetadata {
   readonly cloneUrl: string;
 }
 
+export interface ExpectedGiteaCollaboratorIdentity {
+  readonly userId?: string;
+  readonly giteaUserId: number;
+  readonly email: string;
+}
+
 export interface ProvisionStudentRepoInput {
   readonly templateOwner: string;
   readonly templateRepo: string;
   readonly targetOrg: string;
   readonly targetRepoName: string;
   readonly studentGiteaUsername?: string | null;
+  readonly studentGiteaIdentity?: ExpectedGiteaCollaboratorIdentity | null;
   readonly webhookUrl: string;
   readonly webhookSecret: string;
 }
@@ -83,8 +91,11 @@ interface GiteaVersionApiResponse {
 }
 
 interface GiteaUserApiResponse {
+  readonly id?: number;
   readonly login?: string;
   readonly username?: string;
+  readonly email?: string;
+  readonly is_admin?: boolean;
 }
 
 interface GiteaAccessTokenApiResponse {
@@ -93,9 +104,204 @@ interface GiteaAccessTokenApiResponse {
   readonly sha1?: string;
 }
 
+export interface GiteaSshUrlConfig {
+  readonly sshBaseUrl?: string | null;
+  readonly sshDomain?: string | null;
+  readonly publicUrl?: string | null;
+  readonly sshPort?: string | number | null;
+}
+
+export interface ResolvedLmsGiteaAccount {
+  readonly userId: string;
+  readonly email: string;
+  readonly giteaUsername: string;
+  readonly giteaUserId: number;
+}
+
 const DEFAULT_GITEA_ADMIN_USERNAME = 'lms-gitea-admin';
 const DEFAULT_GITEA_ADMIN_PASSWORD = 'SmartLmsGiteaAdmin2026!';
-const DEFAULT_LMS_SEED_PASSWORD = 'SmartLms@2026!';
+
+export const GITEA_RESERVED_USERNAMES: ReadonlySet<string> = new Set([
+  'admin',
+  'administrator',
+  'root',
+  'git',
+  'gitea',
+  'api',
+  'org',
+  'orgs',
+  'user',
+  'users',
+  'repo',
+  'repos',
+  'login',
+  'logout',
+  'explore',
+  'raw',
+  'metrics',
+  'healthz',
+  'swagger',
+  'oauth2',
+  'webhooks',
+  'settings',
+  'notifications',
+  'issues',
+  'pulls',
+  'stars',
+  'releases',
+  'assets',
+  'public',
+  'debug',
+  'ghost',
+  'status',
+  'v2',
+]);
+
+export function sanitizeGiteaUsernameSlug(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+export function deriveBaseGiteaUsername(input: {
+  readonly institutionalCode?: string | null;
+  readonly email: string;
+}): string {
+  const fromCode = input.institutionalCode
+    ? sanitizeGiteaUsernameSlug(input.institutionalCode)
+    : '';
+  const emailLocalPart = input.email.split('@')[0] ?? '';
+  const fromEmail = sanitizeGiteaUsernameSlug(emailLocalPart);
+
+  let slug = (fromCode.length > 0 ? fromCode : fromEmail) || 'lms-user';
+  slug = slug.slice(0, 26).replace(/^-+|-+$/g, '') || 'lms-user';
+
+  if (GITEA_RESERVED_USERNAMES.has(slug)) {
+    slug = `lms-${slug}`.slice(0, 26).replace(/^-+|-+$/g, '');
+  }
+
+  return slug;
+}
+
+function appendGiteaUsernameSuffix(baseSlug: string, suffix: string): string {
+  const cleanSuffix = sanitizeGiteaUsernameSlug(suffix) || '000000';
+  const maxTotalLength = 39;
+  const maxBaseLength = Math.max(3, maxTotalLength - 1 - cleanSuffix.length);
+  const trimmedBase =
+    baseSlug.slice(0, maxBaseLength).replace(/^-+|-+$/g, '') || 'lms';
+  return `${trimmedBase}-${cleanSuffix}`;
+}
+
+export function buildGiteaUsernameCandidates(
+  baseSlug: string,
+  userId: string,
+): string[] {
+  const compactId =
+    userId.toLowerCase().replace(/-/g, '').replace(/[^a-z0-9]/g, '') ||
+    '0000000000';
+  const suffix6 = compactId.slice(0, 6) || '000000';
+  const suffix10 = compactId.slice(0, 10) || suffix6;
+
+  const ordered: string[] = [
+    baseSlug,
+    appendGiteaUsernameSuffix(baseSlug, suffix6),
+    appendGiteaUsernameSuffix(baseSlug, suffix10),
+  ];
+
+  for (let counter = 1; counter <= 20; counter += 1) {
+    ordered.push(appendGiteaUsernameSuffix(baseSlug, `${suffix10}-${counter}`));
+  }
+
+  return Array.from(new Set(ordered));
+}
+
+export function formatGiteaPublicSshUrl(
+  repoOwner: string,
+  repoName: string,
+  config: GiteaSshUrlConfig = {},
+): string {
+  const cleanOwner = repoOwner.trim().replace(/^\/+|\/+$/g, '');
+  const cleanRepo = repoName
+    .trim()
+    .replace(/\.git$/i, '')
+    .replace(/^\/+|\/+$/g, '');
+  const resolvedPort = String(config.sshPort ?? '').trim() || '2222';
+
+  const rawSshBase = config.sshBaseUrl?.trim() ?? '';
+  if (rawSshBase.length > 0) {
+    if (/^ssh:\/\//i.test(rawSshBase)) {
+      return `${rawSshBase.replace(/\/+$/, '')}/${cleanOwner}/${cleanRepo}.git`;
+    }
+    const stripped = rawSshBase.replace(/\/+$/, '').replace(/:+$/, '');
+    const withUser = stripped.includes('@') ? stripped : `git@${stripped}`;
+    return `${withUser}:${cleanOwner}/${cleanRepo}.git`;
+  }
+
+  const rawSshDomain = config.sshDomain?.trim() ?? '';
+  if (rawSshDomain.length > 0) {
+    const withoutProto = rawSshDomain
+      .replace(/^(ssh|https?):\/\//i, '')
+      .replace(/^git@/i, '')
+      .replace(/\/+.*$/, '');
+    const [hostPartRaw, explicitPort] = withoutProto.split(':');
+    const domainHost = (hostPartRaw ?? '').trim().toLowerCase();
+    const isLocalOrInternal =
+      domainHost === 'localhost' ||
+      domainHost === '127.0.0.1' ||
+      domainHost === 'gitea' ||
+      domainHost === 'host.docker.internal';
+
+    if (isLocalOrInternal) {
+      const outHost = domainHost === '127.0.0.1' ? '127.0.0.1' : 'localhost';
+      const port = explicitPort?.trim() || resolvedPort;
+      return `ssh://git@${outHost}:${port}/${cleanOwner}/${cleanRepo}.git`;
+    }
+    if (explicitPort && explicitPort.trim().length > 0 && explicitPort.trim() !== '22') {
+      return `ssh://git@${domainHost}:${explicitPort.trim()}/${cleanOwner}/${cleanRepo}.git`;
+    }
+    return `git@${domainHost}:${cleanOwner}/${cleanRepo}.git`;
+  }
+
+  const rawPublicUrl = config.publicUrl?.trim() || 'http://localhost:3002';
+  let hostname = 'localhost';
+  try {
+    const parsed = new URL(
+      /^[a-z]+:\/\//i.test(rawPublicUrl) ? rawPublicUrl : `https://${rawPublicUrl}`,
+    );
+    hostname = parsed.hostname.toLowerCase();
+  } catch {
+    hostname = 'localhost';
+  }
+
+  if (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === 'gitea' ||
+    hostname === 'host.docker.internal'
+  ) {
+    const outHost = hostname === '127.0.0.1' ? '127.0.0.1' : 'localhost';
+    return `ssh://git@${outHost}:${resolvedPort}/${cleanOwner}/${cleanRepo}.git`;
+  }
+
+  return `git@${hostname}:${cleanOwner}/${cleanRepo}.git`;
+}
+
+function isPrismaUniqueConstraintViolation(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  const code = (err as { readonly code?: unknown }).code;
+  return code === 'P2002';
+}
+
+function extractPositiveIntId(rawId: unknown): number | null {
+  return typeof rawId === 'number' && Number.isInteger(rawId) && rawId > 0
+    ? rawId
+    : null;
+}
 
 export function isPlaceholderGiteaToken(token: string | null | undefined): boolean {
   if (!token) {
@@ -130,7 +336,20 @@ export class GiteaApiService {
   }
 
   getPublicBaseUrl(): string {
-    return this.publicUrl;
+    return (process.env.GITEA_PUBLIC_URL ?? this.publicUrl).replace(/\/+$/, '');
+  }
+
+  buildPublicSshUrl(repoOwner: string, repoName: string): string {
+    return formatGiteaPublicSshUrl(repoOwner, repoName, {
+      sshBaseUrl: process.env.GITEA_SSH_BASE_URL ?? null,
+      sshDomain: process.env.GITEA_SSH_DOMAIN ?? null,
+      publicUrl: this.getPublicBaseUrl(),
+      sshPort: process.env.GITEA_SSH_PORT ?? '2222',
+    });
+  }
+
+  private generateRandomGiteaPassword(): string {
+    return `${crypto.randomBytes(24).toString('base64url')}A1!z`;
   }
 
   private getAdminCredentials(): { readonly username: string; readonly password: string } {
@@ -396,61 +615,710 @@ export class GiteaApiService {
     }
   }
 
-  private async ensureLmsGiteaUserExists(
-    giteaUsername: string,
+  private isGiteaAdminAccount(
+    giteaUser: GiteaUserApiResponse,
+    fallbackLogin?: string,
+  ): boolean {
+    if (giteaUser.is_admin === true) {
+      return true;
+    }
+    const adminUsernameLc = this.getAdminCredentials().username.trim().toLowerCase();
+    const resolvedLogin = (
+      giteaUser.login ??
+      giteaUser.username ??
+      fallbackLogin ??
+      ''
+    )
+      .trim()
+      .toLowerCase();
+    return resolvedLogin.length > 0 && resolvedLogin === adminUsernameLc;
+  }
+
+  private async findLinkedGiteaOAuthProviderId(
+    userId: string,
+  ): Promise<string | null> {
+    try {
+      const linked = await this.prisma.oAuthAccount?.findFirst?.({
+        where: { userId, provider: 'GITEA' },
+        select: { providerAccountId: true },
+      });
+      const providerId = linked?.providerAccountId?.trim() ?? '';
+      return providerId.length > 0 ? providerId : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Ensures an LMS User has a collision-free and identity-verified Gitea account, checking
+   * BOTH PostgreSQL (`User.giteaUsername` / `User.giteaUserId`) AND live Gitea
+   * (`/api/v1/users/{username}` + `/api/v1/orgs/{username}`). For pre-existing
+   * `User.giteaUsername`, strictly verifies numeric `giteaUserId`, non-admin status,
+   * cross-user DB uniqueness, and email/OAuth identity before returning.
+   */
+  async ensureCollisionFreeLmsGiteaAccount(
+    userId: string,
+  ): Promise<ResolvedLmsGiteaAccount> {
+    const user = await this.prisma.user.findUniqueOrThrow({
+      where: { id: userId },
+      select: {
+        id: true,
+        email: true,
+        fullName: true,
+        institutionalCode: true,
+        giteaUsername: true,
+        giteaUserId: true,
+      },
+    });
+
+    const authHeader = await this.resolveAdminAuthHeader();
+    const headers: Record<string, string> = {
+      Authorization: authHeader,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    };
+
+    const normalizedEmail = user.email.trim().toLowerCase();
+    const existingUsername = user.giteaUsername?.trim() ?? '';
+
+    if (existingUsername.length > 0) {
+      const otherUsernameOwner = await this.prisma.user.findFirst({
+        where: {
+          giteaUsername: existingUsername,
+          NOT: { id: user.id },
+        },
+        select: { id: true },
+      });
+      if (otherUsernameOwner) {
+        throw new ConflictException({
+          errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+          message: `Gitea username '${existingUsername}' is already bound to another LMS user`,
+        });
+      }
+
+      const linkedGiteaOAuthId = await this.findLinkedGiteaOAuthProviderId(user.id);
+
+      const orgResp = await fetch(
+        `${this.internalUrl}/api/v1/orgs/${encodeURIComponent(existingUsername)}`,
+        {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(6000),
+        },
+      );
+      if (orgResp.ok) {
+        throw new ConflictException({
+          errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+          message: `Pre-configured Gitea username '${existingUsername}' collides with an existing Gitea organization`,
+        });
+      }
+      if (orgResp.status !== 404) {
+        throw new BadGatewayException({
+          errorCode: 'GITEA_ORG_LOOKUP_FAILED',
+          message: `Failed checking Gitea organization status for '${existingUsername}' (${orgResp.status})`,
+        });
+      }
+
+      const userResp = await fetch(
+        `${this.internalUrl}/api/v1/users/${encodeURIComponent(existingUsername)}`,
+        {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(6000),
+        },
+      );
+
+      if (userResp.ok) {
+        const liveUser = (await userResp.json()) as GiteaUserApiResponse;
+        const liveId = extractPositiveIntId(liveUser.id);
+        if (liveId === null) {
+          throw new BadGatewayException({
+            errorCode: 'GITEA_USER_LOOKUP_FAILED',
+            message: `Gitea returned an invalid numeric user ID for '${existingUsername}'`,
+          });
+        }
+
+        const liveLogin = (liveUser.login ?? liveUser.username ?? '').trim();
+        if (liveLogin.length > 0 && liveLogin.toLowerCase() !== existingUsername.toLowerCase()) {
+          throw new ConflictException({
+            errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+            message: `Live Gitea login '${liveLogin}' does not match expected '${existingUsername}'`,
+          });
+        }
+
+        if (this.isGiteaAdminAccount(liveUser, existingUsername)) {
+          throw new ConflictException({
+            errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+            message: `Gitea administrator account '${existingUsername}' cannot be bound as a student/teacher collaborator`,
+          });
+        }
+
+        const otherIdOwner = await this.prisma.user.findFirst({
+          where: {
+            giteaUserId: liveId,
+            NOT: { id: user.id },
+          },
+          select: { id: true },
+        });
+        if (otherIdOwner) {
+          throw new ConflictException({
+            errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+            message: `Gitea user ID ${liveId} ('${existingUsername}') is already bound to another LMS user`,
+          });
+        }
+
+        if (user.giteaUserId !== null && user.giteaUserId !== liveId) {
+          throw new ConflictException({
+            errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+            message: `Stored giteaUserId (${user.giteaUserId}) does not match live Gitea user ID (${liveId}) for '${existingUsername}'`,
+          });
+        }
+
+        const liveEmail = (liveUser.email ?? '').trim().toLowerCase();
+        const emailMatches = liveEmail.length > 0 && liveEmail === normalizedEmail;
+        const oauthMatches =
+          linkedGiteaOAuthId !== null && linkedGiteaOAuthId === String(liveId);
+        if (!emailMatches && !oauthMatches) {
+          throw new ConflictException({
+            errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+            message: `Live Gitea account '${existingUsername}' (id=${liveId}) does not match LMS user email or verified Gitea OAuth binding`,
+          });
+        }
+
+        if (user.giteaUserId === null) {
+          try {
+            await this.prisma.user.update({
+              where: { id: user.id },
+              data: { giteaUserId: liveId },
+            });
+          } catch (err) {
+            if (isPrismaUniqueConstraintViolation(err)) {
+              throw new ConflictException({
+                errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+                message: `Gitea user ID ${liveId} was concurrently claimed by another LMS user`,
+              });
+            }
+            throw err;
+          }
+        }
+
+        return {
+          userId: user.id,
+          email: user.email,
+          giteaUsername: existingUsername,
+          giteaUserId: liveId,
+        };
+      }
+
+      if (userResp.status !== 404) {
+        throw new BadGatewayException({
+          errorCode: 'GITEA_USER_LOOKUP_FAILED',
+          message: `Failed checking Gitea user '${existingUsername}' (${userResp.status})`,
+        });
+      }
+
+      // Live Gitea returned 404 for existingUsername
+      if (user.giteaUserId !== null) {
+        throw new ConflictException({
+          errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+          message: `Bound Gitea account '${existingUsername}' (giteaUserId=${user.giteaUserId}) is missing or renamed in Gitea; refusing silent recreation`,
+        });
+      }
+
+      const existingLc = existingUsername.toLowerCase();
+      if (
+        GITEA_RESERVED_USERNAMES.has(existingLc) ||
+        existingLc === this.getAdminCredentials().username.trim().toLowerCase()
+      ) {
+        throw new ConflictException({
+          errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+          message: `Pre-configured giteaUsername '${existingUsername}' is a reserved or administrative Gitea identifier`,
+        });
+      }
+
+      const randomPassword = this.generateRandomGiteaPassword();
+      const createExistingResp = await fetch(`${this.internalUrl}/api/v1/admin/users`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          username: existingUsername,
+          email: user.email,
+          full_name: user.fullName || existingUsername,
+          password: randomPassword,
+          must_change_password: false,
+          send_notify: false,
+          visibility: 'public',
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (createExistingResp.status === 422) {
+        const errBody = await createExistingResp.text().catch(() => '');
+        throw new ConflictException({
+          errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+          message: `Cannot provision pre-configured Gitea user '${existingUsername}' due to Gitea identity conflict: ${errBody.slice(0, 200)}`,
+        });
+      }
+
+      if (!createExistingResp.ok) {
+        const errBody = await createExistingResp.text().catch(() => '');
+        throw new BadGatewayException({
+          errorCode: 'GITEA_USER_CREATE_FAILED',
+          message: `Failed creating Gitea user '${existingUsername}' (${createExistingResp.status}): ${errBody.slice(0, 200)}`,
+        });
+      }
+
+      const createdExisting = (await createExistingResp.json()) as GiteaUserApiResponse;
+      const createdExistingId = extractPositiveIntId(createdExisting.id);
+      if (createdExistingId === null) {
+        throw new BadGatewayException({
+          errorCode: 'GITEA_USER_CREATE_FAILED',
+          message: `Gitea did not return a valid numeric ID when creating '${existingUsername}'`,
+        });
+      }
+
+      try {
+        await this.prisma.user.update({
+          where: { id: user.id },
+          data: { giteaUserId: createdExistingId },
+        });
+      } catch (err) {
+        if (isPrismaUniqueConstraintViolation(err)) {
+          throw new ConflictException({
+            errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+            message: `Gitea user ID ${createdExistingId} collided with another LMS user record`,
+          });
+        }
+        throw err;
+      }
+
+      return {
+        userId: user.id,
+        email: user.email,
+        giteaUsername: existingUsername,
+        giteaUserId: createdExistingId,
+      };
+    }
+
+    const baseSlug = deriveBaseGiteaUsername({
+      institutionalCode: user.institutionalCode,
+      email: user.email,
+    });
+    const candidates = buildGiteaUsernameCandidates(baseSlug, user.id);
+
+    for (const candidate of candidates) {
+      // 1. Check PostgreSQL for another LMS User already owning this giteaUsername
+      const dbCollision = await this.prisma.user.findFirst({
+        where: {
+          giteaUsername: candidate,
+          NOT: { id: user.id },
+        },
+        select: { id: true },
+      });
+      if (dbCollision) {
+        continue;
+      }
+
+      // 2. Check live Gitea organizations (/api/v1/orgs/{candidate})
+      const orgResp = await fetch(
+        `${this.internalUrl}/api/v1/orgs/${encodeURIComponent(candidate)}`,
+        {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(6000),
+        },
+      );
+      if (orgResp.ok) {
+        // Never collide with an existing Gitea organization
+        continue;
+      }
+      if (orgResp.status !== 404) {
+        throw new BadGatewayException({
+          errorCode: 'GITEA_ORG_LOOKUP_FAILED',
+          message: `Failed checking Gitea organization availability for '${candidate}' (${orgResp.status})`,
+        });
+      }
+
+      // 3. Check live Gitea users (/api/v1/users/{candidate})
+      const userResp = await fetch(
+        `${this.internalUrl}/api/v1/users/${encodeURIComponent(candidate)}`,
+        {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(6000),
+        },
+      );
+
+      if (userResp.ok) {
+        const giteaUser = (await userResp.json()) as GiteaUserApiResponse;
+        const giteaEmail = giteaUser.email?.trim().toLowerCase() ?? '';
+        const giteaUserId = extractPositiveIntId(giteaUser.id);
+
+        if (
+          giteaUserId !== null &&
+          !this.isGiteaAdminAccount(giteaUser, candidate) &&
+          giteaEmail.length > 0 &&
+          giteaEmail === normalizedEmail
+        ) {
+          const idOwnerCollision = await this.prisma.user.findFirst({
+            where: {
+              OR: [{ giteaUsername: candidate }, { giteaUserId }],
+              NOT: { id: user.id },
+            },
+            select: { id: true },
+          });
+
+          if (!idOwnerCollision) {
+            try {
+              const linked = await this.prisma.user.update({
+                where: { id: user.id },
+                data: {
+                  giteaUsername: candidate,
+                  giteaUserId,
+                },
+                select: { giteaUsername: true, giteaUserId: true },
+              });
+              return {
+                userId: user.id,
+                email: user.email,
+                giteaUsername: linked.giteaUsername ?? candidate,
+                giteaUserId: linked.giteaUserId ?? giteaUserId,
+              };
+            } catch (err) {
+              if (isPrismaUniqueConstraintViolation(err)) {
+                const refreshed = await this.prisma.user.findUnique({
+                  where: { id: user.id },
+                  select: { giteaUsername: true, giteaUserId: true },
+                });
+                if (refreshed?.giteaUsername && refreshed.giteaUserId !== null) {
+                  return {
+                    userId: user.id,
+                    email: user.email,
+                    giteaUsername: refreshed.giteaUsername,
+                    giteaUserId: refreshed.giteaUserId,
+                  };
+                }
+                continue;
+              }
+              throw err;
+            }
+          }
+        }
+
+        // Different email, admin account, or Gitea user ID already owned by another LMS user -> never hijack!
+        continue;
+      }
+
+      if (userResp.status !== 404) {
+        throw new BadGatewayException({
+          errorCode: 'GITEA_USER_LOOKUP_FAILED',
+          message: `Failed checking Gitea user availability for '${candidate}' (${userResp.status})`,
+        });
+      }
+
+      // 4. Candidate is 100% free in both PostgreSQL & Gitea -> create Gitea user
+      const randomPassword = this.generateRandomGiteaPassword();
+      const createResp = await fetch(`${this.internalUrl}/api/v1/admin/users`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          username: candidate,
+          email: user.email,
+          full_name: user.fullName || candidate,
+          password: randomPassword,
+          must_change_password: false,
+          send_notify: false,
+          visibility: 'public',
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+
+      if (createResp.status === 422) {
+        const errBody = await createResp.text();
+        // If Gitea already has another account with this exact email, verify if unowned and linkable
+        if (/e-?mail/i.test(errBody)) {
+          const linkedExisting = await this.tryLinkExistingGiteaUserByEmail(
+            user.id,
+            user.email,
+            normalizedEmail,
+            headers,
+          );
+          if (linkedExisting) {
+            return linkedExisting;
+          }
+        }
+        // Username race in Gitea -> advance to next deterministic suffix candidate
+        continue;
+      }
+
+      if (!createResp.ok) {
+        const errBody = await createResp.text();
+        throw new BadGatewayException({
+          errorCode: 'GITEA_USER_CREATE_FAILED',
+          message: `Failed creating Gitea user '${candidate}' (${createResp.status}): ${errBody.slice(0, 200)}`,
+        });
+      }
+
+      const createdGiteaUser = (await createResp.json()) as GiteaUserApiResponse;
+      const createdId = extractPositiveIntId(createdGiteaUser.id);
+      if (createdId === null) {
+        throw new BadGatewayException({
+          errorCode: 'GITEA_USER_CREATE_FAILED',
+          message: `Gitea did not return a valid numeric ID when creating '${candidate}'`,
+        });
+      }
+
+      try {
+        const updated = await this.prisma.user.update({
+          where: { id: user.id },
+          data: {
+            giteaUsername: candidate,
+            giteaUserId: createdId,
+          },
+          select: { giteaUsername: true, giteaUserId: true },
+        });
+        return {
+          userId: user.id,
+          email: user.email,
+          giteaUsername: updated.giteaUsername ?? candidate,
+          giteaUserId: updated.giteaUserId ?? createdId,
+        };
+      } catch (err) {
+        if (isPrismaUniqueConstraintViolation(err)) {
+          const refreshed = await this.prisma.user.findUnique({
+            where: { id: user.id },
+            select: { giteaUsername: true, giteaUserId: true },
+          });
+          if (refreshed?.giteaUsername && refreshed.giteaUserId !== null) {
+            await fetch(
+              `${this.internalUrl}/api/v1/admin/users/${encodeURIComponent(candidate)}`,
+              {
+                method: 'DELETE',
+                headers,
+                signal: AbortSignal.timeout(6000),
+              },
+            ).catch(() => undefined);
+            return {
+              userId: user.id,
+              email: user.email,
+              giteaUsername: refreshed.giteaUsername,
+              giteaUserId: refreshed.giteaUserId,
+            };
+          }
+          await fetch(
+            `${this.internalUrl}/api/v1/admin/users/${encodeURIComponent(candidate)}`,
+            {
+              method: 'DELETE',
+              headers,
+              signal: AbortSignal.timeout(6000),
+            },
+          ).catch(() => undefined);
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw new BadGatewayException({
+      errorCode: 'GITEA_USERNAME_EXHAUSTED',
+      message: 'Unable to allocate a collision-free Gitea username after exhausting deterministic suffixes',
+    });
+  }
+
+  private async tryLinkExistingGiteaUserByEmail(
+    userId: string,
+    rawUserEmail: string,
+    normalizedEmail: string,
     headers: Record<string, string>,
+  ): Promise<ResolvedLmsGiteaAccount | null> {
+    try {
+      const searchResp = await fetch(
+        `${this.internalUrl}/api/v1/users/search?q=${encodeURIComponent(normalizedEmail)}&limit=20`,
+        {
+          method: 'GET',
+          headers,
+          signal: AbortSignal.timeout(6000),
+        },
+      );
+      if (!searchResp.ok) {
+        return null;
+      }
+      const payload = (await searchResp.json()) as {
+        readonly data?: ReadonlyArray<GiteaUserApiResponse>;
+      };
+      const match = (payload.data ?? []).find(
+        (u) => (u.email?.trim().toLowerCase() ?? '') === normalizedEmail,
+      );
+      const matchLogin = (match?.login ?? match?.username ?? '').trim();
+      const matchId = extractPositiveIntId(match?.id);
+      if (
+        !match ||
+        !matchLogin ||
+        matchId === null ||
+        this.isGiteaAdminAccount(match, matchLogin)
+      ) {
+        return null;
+      }
+
+      const dbCollision = await this.prisma.user.findFirst({
+        where: {
+          OR: [{ giteaUsername: matchLogin }, { giteaUserId: matchId }],
+          NOT: { id: userId },
+        },
+        select: { id: true },
+      });
+      if (dbCollision) {
+        return null;
+      }
+
+      const linked = await this.prisma.user.update({
+        where: { id: userId },
+        data: {
+          giteaUsername: matchLogin,
+          giteaUserId: matchId,
+        },
+        select: { giteaUsername: true, giteaUserId: true },
+      });
+      return {
+        userId,
+        email: rawUserEmail,
+        giteaUsername: linked.giteaUsername ?? matchLogin,
+        giteaUserId: linked.giteaUserId ?? matchId,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async ensureRepositoryWriteCollaborator(
+    repoOwner: string,
+    repoName: string,
+    giteaUsername: string,
+    expectedIdentity?: ExpectedGiteaCollaboratorIdentity | null,
   ): Promise<void> {
-    const cleanUsername = giteaUsername.trim();
-    if (!cleanUsername) {
+    const cleanUser = giteaUsername.trim();
+    if (!cleanUser) {
       return;
     }
 
+    let expectedUserId = expectedIdentity?.userId;
+    let expectedGiteaUserId = extractPositiveIntId(expectedIdentity?.giteaUserId);
+    let expectedEmail = expectedIdentity?.email?.trim() ?? '';
+
+    if (!expectedIdentity) {
+      const dbUser = await this.prisma.user?.findUnique?.({
+        where: { giteaUsername: cleanUser },
+        select: { id: true, email: true, giteaUserId: true },
+      });
+      if (!dbUser || dbUser.giteaUserId === null || !dbUser.email.trim()) {
+        throw new ConflictException({
+          errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+          message: `Cannot grant collaborator access to '${cleanUser}': LMS user lacks a verified bound giteaUserId`,
+        });
+      }
+      expectedUserId = dbUser.id;
+      expectedGiteaUserId = extractPositiveIntId(dbUser.giteaUserId);
+      expectedEmail = dbUser.email.trim();
+    }
+
+    if (expectedGiteaUserId === null || expectedEmail.length === 0) {
+      throw new ConflictException({
+        errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+        message: `Cannot grant collaborator access to '${cleanUser}': expected Gitea identity is incomplete`,
+      });
+    }
+
+    const authHeader = await this.resolveAdminAuthHeader();
+    const headers: Record<string, string> = {
+      Authorization: authHeader,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    };
+
     const userCheck = await fetch(
-      `${this.internalUrl}/api/v1/users/${encodeURIComponent(cleanUsername)}`,
+      `${this.internalUrl}/api/v1/users/${encodeURIComponent(cleanUser)}`,
       {
         method: 'GET',
         headers,
         signal: AbortSignal.timeout(6000),
       },
     );
-    if (userCheck.ok) {
-      return;
-    }
-    if (userCheck.status !== 404) {
-      return;
-    }
-
-    let email = `${cleanUsername}@lms.edu`;
-    let fullName = cleanUsername;
-    try {
-      const dbUser = await this.prisma.user?.findFirst?.({
-        where: { giteaUsername: cleanUsername },
-        select: { email: true, fullName: true },
+    if (userCheck.status === 404) {
+      throw new ConflictException({
+        errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+        message: `Cannot grant collaborator access: Gitea user '${cleanUser}' does not exist in Gitea`,
       });
-      if (dbUser?.email) {
-        email = dbUser.email;
-      }
-      if (dbUser?.fullName) {
-        fullName = dbUser.fullName;
-      }
-    } catch {
-      // Ignore DB fallback errors
+    }
+    if (!userCheck.ok) {
+      throw new BadGatewayException({
+        errorCode: 'GITEA_USER_LOOKUP_FAILED',
+        message: `Failed verifying Gitea user '${cleanUser}' prior to collaborator grant (${userCheck.status})`,
+      });
     }
 
-    const seedPassword = process.env.LMS_SEED_PASSWORD?.trim() || DEFAULT_LMS_SEED_PASSWORD;
-    await fetch(`${this.internalUrl}/api/v1/admin/users`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        username: cleanUsername,
-        email,
-        full_name: fullName,
-        password: seedPassword,
-        must_change_password: false,
-        visibility: 'public',
-      }),
-      signal: AbortSignal.timeout(8000),
-    });
+    const liveUser = (await userCheck.json()) as GiteaUserApiResponse;
+    const liveId = extractPositiveIntId(liveUser.id);
+    const liveLogin = (liveUser.login ?? liveUser.username ?? '').trim();
+    const liveEmail = (liveUser.email ?? '').trim().toLowerCase();
+    const normalizedExpectedEmail = expectedEmail.toLowerCase();
+
+    if (
+      liveId === null ||
+      liveId !== expectedGiteaUserId ||
+      this.isGiteaAdminAccount(liveUser, cleanUser) ||
+      liveLogin.length === 0 ||
+      liveLogin.toLowerCase() !== cleanUser.toLowerCase()
+    ) {
+      throw new ConflictException({
+        errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+        message: `Pre-grant Gitea identity verification failed for '${cleanUser}' (expected id=${expectedGiteaUserId}, got id=${String(liveId)})`,
+      });
+    }
+
+    let identityVerified = liveEmail.length > 0 && liveEmail === normalizedExpectedEmail;
+    if (!identityVerified && expectedUserId) {
+      const linkedOAuthId = await this.findLinkedGiteaOAuthProviderId(expectedUserId);
+      identityVerified = linkedOAuthId !== null && linkedOAuthId === String(liveId);
+    }
+    if (!identityVerified) {
+      throw new ConflictException({
+        errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+        message: `Pre-grant Gitea email/OAuth verification failed for '${cleanUser}'`,
+      });
+    }
+
+    if (expectedUserId && this.prisma.user?.findFirst) {
+      const crossUserCollision = await this.prisma.user.findFirst({
+        where: {
+          OR: [{ giteaUsername: cleanUser }, { giteaUserId: liveId }],
+          NOT: { id: expectedUserId },
+        },
+        select: { id: true },
+      });
+      if (crossUserCollision) {
+        throw new ConflictException({
+          errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+          message: `Gitea identity '${cleanUser}' (id=${liveId}) collides with another LMS user`,
+        });
+      }
+    }
+
+    const collaboratorResp = await fetch(
+      `${this.internalUrl}/api/v1/repos/${encodeURIComponent(repoOwner)}/${encodeURIComponent(repoName)}/collaborators/${encodeURIComponent(cleanUser)}`,
+      {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ permission: 'write' }),
+        signal: AbortSignal.timeout(8000),
+      },
+    );
+    if (!collaboratorResp.ok) {
+      const errBody = await collaboratorResp.text().catch(() => '');
+      throw new BadGatewayException({
+        errorCode: 'GITEA_COLLABORATOR_GRANT_FAILED',
+        message: `Failed granting write collaborator permission to '${cleanUser}' on '${repoOwner}/${repoName}' (${collaboratorResp.status}): ${errBody.slice(0, 200)}`,
+      });
+    }
   }
 
   async checkHealth(): Promise<GiteaHealthStatus> {
@@ -767,21 +1635,12 @@ export class GiteaApiService {
 
     if (input.studentGiteaUsername && input.studentGiteaUsername.trim().length > 0) {
       const cleanStudentUser = input.studentGiteaUsername.trim();
-      await this.ensureLmsGiteaUserExists(cleanStudentUser, headers);
-      const collaboratorResp = await fetch(
-        `${this.internalUrl}/api/v1/repos/${encodeURIComponent(normalizedOrg)}/${encodeURIComponent(normalizedRepo)}/collaborators/${encodeURIComponent(cleanStudentUser)}`,
-        {
-          method: 'PUT',
-          headers,
-          body: JSON.stringify({ permission: 'write' }),
-          signal: AbortSignal.timeout(8000),
-        },
+      await this.ensureRepositoryWriteCollaborator(
+        normalizedOrg,
+        normalizedRepo,
+        cleanStudentUser,
+        input.studentGiteaIdentity ?? null,
       );
-      if (!collaboratorResp.ok && collaboratorResp.status !== 404) {
-        this.logger.warn(
-          `Gitea collaborator grant returned ${collaboratorResp.status} for ${cleanStudentUser}`,
-        );
-      }
     }
 
     // Idempotently attach push webhook if not already registered
@@ -828,10 +1687,8 @@ export class GiteaApiService {
       }
     }
 
-    const publicCloneUrl = `${this.publicUrl}/${encodeURIComponent(normalizedOrg)}/${encodeURIComponent(normalizedRepo)}.git`;
-    const sshUrl =
-      repoData.ssh_url ??
-      `ssh://git@localhost:2222/${normalizedOrg}/${normalizedRepo}.git`;
+    const publicCloneUrl = `${this.getPublicBaseUrl()}/${encodeURIComponent(normalizedOrg)}/${encodeURIComponent(normalizedRepo)}.git`;
+    const sshUrl = this.buildPublicSshUrl(normalizedOrg, normalizedRepo);
 
     return {
       repoOwner: normalizedOrg,

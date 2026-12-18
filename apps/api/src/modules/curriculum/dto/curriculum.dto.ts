@@ -28,6 +28,7 @@ import {
   TicketType,
   UnlockTargetType,
 } from '@smart-lms/shared';
+import { RubricScoreBreakdownItemDto } from '../../grading/dto/grading.dto';
 
 export class EnrolledCourseInfoDto {
   @ApiProperty({ format: 'uuid' })
@@ -706,20 +707,35 @@ export class GradeRecordResponseDto {
   @ApiProperty({ format: 'uuid' })
   attemptId!: string;
 
+  @ApiPropertyOptional({ format: 'uuid', nullable: true })
+  graderId!: string | null;
+
   @ApiProperty()
   rawScore!: number;
 
   @ApiProperty()
   latePenaltyApplied!: number;
 
+  @ApiPropertyOptional({ nullable: true })
+  peerReviewScoreAvg!: number | null;
+
   @ApiProperty()
   finalScore!: number;
+
+  @ApiPropertyOptional({ nullable: true })
+  feedbackMarkdown!: string | null;
+
+  @ApiPropertyOptional({ type: () => [RubricScoreBreakdownItemDto], nullable: true })
+  rubricBreakdownJson!: RubricScoreBreakdownItemDto[] | null;
 
   @ApiProperty()
   isPublished!: boolean;
 
   @ApiProperty({ format: 'date-time' })
   gradedAt!: string;
+
+  @ApiProperty({ format: 'date-time' })
+  updatedAt!: string;
 }
 
 export class CreateSectionTicketDto {
