@@ -2939,6 +2939,14 @@ export interface components {
             /** @enum {string} */
             status: "DRAFT" | "PROVISIONED" | "SUBMITTED" | "LATE_SUBMITTED" | "GRADING" | "GRADED" | "APPEALED";
         };
+        RubricScoreBreakdownItemDto: {
+            /** Format: uuid */
+            criterionId: string;
+            levelId?: string;
+            /** @example 35 */
+            pointsAwarded: number;
+            comment?: string;
+        };
         GradeRecordResponseDto: {
             /** Format: uuid */
             id: string;
@@ -2946,12 +2954,19 @@ export interface components {
             submissionId: string;
             /** Format: uuid */
             attemptId: string;
+            /** Format: uuid */
+            graderId?: Record<string, never> | null;
             rawScore: number;
             latePenaltyApplied: number;
+            peerReviewScoreAvg?: Record<string, never> | null;
             finalScore: number;
+            feedbackMarkdown?: Record<string, never> | null;
+            rubricBreakdownJson?: components["schemas"]["RubricScoreBreakdownItemDto"][] | null;
             isPublished: boolean;
             /** Format: date-time */
             gradedAt: string;
+            /** Format: date-time */
+            updatedAt: string;
         };
         ReceivedAnonymizedPeerReviewDto: {
             /** @example Reviewer #8C4E */
@@ -3059,14 +3074,6 @@ export interface components {
             /** Format: uuid */
             annotationId: string;
         };
-        RubricScoreBreakdownItemDto: {
-            /** Format: uuid */
-            criterionId: string;
-            levelId?: string;
-            /** @example 35 */
-            pointsAwarded: number;
-            comment?: string;
-        };
         SubmitRubricGradeDto: {
             /** Format: uuid */
             attemptId?: string;
@@ -3096,6 +3103,8 @@ export interface components {
             isPublished: boolean;
             /** Format: date-time */
             gradedAt: string;
+            /** Format: date-time */
+            updatedAt: string;
         };
         GradebookAssignmentColumnDto: {
             /** Format: uuid */

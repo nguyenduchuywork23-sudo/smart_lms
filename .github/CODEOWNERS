@@ -1,0 +1,4 @@
+# Mandatory code owner review for CI/CD pipelines & AWS EC2 production deployment assets
+/.github/workflows/** @nguyenduchuywork23-sudo @ANEHHAU
+/.github/CODEOWNERS @nguyenduchuywork23-sudo @ANEHHAU
+/docker/aws/** @nguyenduchuywork23-sudo @ANEHHAU

@@ -2,7 +2,7 @@
 # Smart LMS — Multi-Stage NestJS 10 Dockerfile (Targets: `api` and `worker`)
 # ==============================================================================
 
-FROM node:20-alpine AS deps
+FROM node:22-alpine AS deps
 RUN apk add --no-cache libc6-compat openssl
 WORKDIR /app
 
@@ -13,7 +13,7 @@ COPY apps/web/package.json ./apps/web/package.json
 
 RUN npm ci
 
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 RUN apk add --no-cache libc6-compat openssl
 WORKDIR /app
 
@@ -30,8 +30,10 @@ RUN npm run build --workspace=@smart-lms/api
 # ------------------------------------------------------------------------------
 # Target 1: HTTP REST + OpenAPI Server (`api` on :4000)
 # ------------------------------------------------------------------------------
-FROM node:20-alpine AS api
+FROM node:22-alpine AS api
 RUN apk add --no-cache openssl wget curl
+ARG GIT_COMMIT_SHA=unknown
+LABEL org.opencontainers.image.revision="${GIT_COMMIT_SHA}"
 ENV NODE_ENV=production
 WORKDIR /app
 
@@ -54,8 +56,10 @@ CMD ["node", "dist/main.js"]
 # ------------------------------------------------------------------------------
 # Target 2: Isolated BullMQ Async Worker (`worker` with internal probe :4001)
 # ------------------------------------------------------------------------------
-FROM node:20-alpine AS worker
+FROM node:22-alpine AS worker
 RUN apk add --no-cache openssl git wget curl bash
+ARG GIT_COMMIT_SHA=unknown
+LABEL org.opencontainers.image.revision="${GIT_COMMIT_SHA}"
 ENV NODE_ENV=production
 WORKDIR /app
 

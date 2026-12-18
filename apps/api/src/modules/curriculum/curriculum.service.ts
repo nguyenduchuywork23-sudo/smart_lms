@@ -836,11 +836,16 @@ export class CurriculumService {
       id: record.id,
       submissionId: record.submissionId,
       attemptId: record.attemptId,
+      graderId: record.graderId,
       rawScore: record.rawScore,
       latePenaltyApplied: record.latePenaltyApplied,
+      peerReviewScoreAvg: record.peerReviewScoreAvg,
       finalScore: record.finalScore,
+      feedbackMarkdown: record.feedbackMarkdown,
+      rubricBreakdownJson: null,
       isPublished: record.isPublished,
       gradedAt: record.gradedAt.toISOString(),
+      updatedAt: record.updatedAt.toISOString(),
     };
   }
 

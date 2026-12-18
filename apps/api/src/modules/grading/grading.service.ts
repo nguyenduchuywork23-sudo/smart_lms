@@ -30,6 +30,7 @@ import {
   calculateRubricAndFinalGrade,
   computeWeightedCourseFinalScore,
 } from './rubric-grade.calculator';
+import { maskStudentSubmissionStatus } from '../submissions/submissions.service';
 
 @Injectable()
 export class GradingService {
@@ -377,6 +378,9 @@ export class GradingService {
       select: {
         id: true,
         sectionCode: true,
+        term: {
+          select: { gradingPolicyJson: true },
+        },
         assignments: {
           where: isStudent ? { isPublished: true } : undefined,
           orderBy: { dueDate: 'asc' },
@@ -421,6 +425,11 @@ export class GradingService {
         },
         include: {
           gradeRecord: true,
+          attempts: {
+            orderBy: { attemptNumber: 'desc' },
+            take: 1,
+            select: { isLate: true },
+          },
         },
       }),
     ]);
@@ -437,31 +446,66 @@ export class GradingService {
       weightPercent: a.weightPercent,
     }));
 
-    const rows: GradebookStudentRowDto[] = enrollments.map((enroll) => ({
-      studentId: enroll.user.id,
-      fullName: enroll.user.fullName,
-      email: enroll.user.email,
-      institutionalCode: enroll.user.institutionalCode,
-      attendanceRate: enroll.attendanceRate,
-      courseFinalScore: enroll.finalScore,
-      letterGrade: enroll.letterGrade,
-      grades: section.assignments.map((asgn) => {
+    const rows: GradebookStudentRowDto[] = enrollments.map((enroll) => {
+      const publishedWeightedItems: Array<{
+        finalScore: number;
+        maxScore: number;
+        weightPercent: number;
+      }> = [];
+
+      const grades = section.assignments.map((asgn) => {
         const sub = subMap.get(`${enroll.user.id}:${asgn.id}`);
         const gr = sub?.gradeRecord ?? null;
-        const visibleToViewer = !isStudent || Boolean(gr?.isPublished);
+        const isGradePublished = Boolean(gr?.isPublished);
+        const visibleToViewer = !isStudent || isGradePublished;
+
+        if (gr && isGradePublished) {
+          publishedWeightedItems.push({
+            finalScore: gr.finalScore,
+            maxScore: asgn.maxScore,
+            weightPercent: asgn.weightPercent,
+          });
+        }
+
+        const cellStatus = sub
+          ? isStudent
+            ? maskStudentSubmissionStatus({
+                status: sub.status as SubmissionStatus,
+                isGradePublished,
+                latestAttemptIsLate: Boolean(sub.attempts[0]?.isLate),
+                hasAttempts: sub.latestAttemptNumber > 0 || sub.attempts.length > 0,
+              })
+            : sub.status
+          : null;
 
         return {
           assignmentId: asgn.id,
           submissionId: sub?.id ?? null,
-          status: sub?.status ?? null,
+          status: cellStatus,
           rawScore: gr && visibleToViewer ? gr.rawScore : null,
           latePenaltyApplied: gr && visibleToViewer ? gr.latePenaltyApplied : null,
           peerReviewScoreAvg: gr && visibleToViewer ? gr.peerReviewScoreAvg : null,
           finalScore: gr && visibleToViewer ? gr.finalScore : null,
-          isPublished: Boolean(gr?.isPublished),
+          isPublished: isGradePublished,
         };
-      }),
-    }));
+      });
+
+      const publishedRollup = computeWeightedCourseFinalScore(
+        publishedWeightedItems,
+        section.term?.gradingPolicyJson,
+      );
+
+      return {
+        studentId: enroll.user.id,
+        fullName: enroll.user.fullName,
+        email: enroll.user.email,
+        institutionalCode: enroll.user.institutionalCode,
+        attendanceRate: enroll.attendanceRate,
+        courseFinalScore: isStudent ? publishedRollup.finalScore : enroll.finalScore,
+        letterGrade: isStudent ? publishedRollup.letterGrade : enroll.letterGrade,
+        grades,
+      };
+    });
 
     let csv: string | null = null;
     if (format?.toLowerCase() === 'csv') {
@@ -631,6 +675,7 @@ export class GradingService {
     feedbackMarkdown: string | null;
     isPublished: boolean;
     gradedAt: Date;
+    updatedAt: Date;
   }): DetailedGradeRecordResponseDto {
     const breakdown: RubricScoreBreakdownItemDto[] | null = Array.isArray(
       gr.rubricBreakdownJson,
@@ -662,6 +707,7 @@ export class GradingService {
       rubricBreakdownJson: breakdown,
       isPublished: gr.isPublished,
       gradedAt: gr.gradedAt.toISOString(),
+      updatedAt: gr.updatedAt.toISOString(),
     };
   }
 }

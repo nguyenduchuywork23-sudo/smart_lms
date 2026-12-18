@@ -9466,6 +9466,31 @@
           "status"
         ]
       },
+      "RubricScoreBreakdownItemDto": {
+        "type": "object",
+        "properties": {
+          "criterionId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "levelId": {
+            "type": "string"
+          },
+          "pointsAwarded": {
+            "type": "number",
+            "example": 35,
+            "minimum": 0
+          },
+          "comment": {
+            "type": "string",
+            "maxLength": 2000
+          }
+        },
+        "required": [
+          "criterionId",
+          "pointsAwarded"
+        ]
+      },
       "GradeRecordResponseDto": {
         "type": "object",
         "properties": {
@@ -9481,19 +9506,43 @@
             "type": "string",
             "format": "uuid"
           },
+          "graderId": {
+            "type": "object",
+            "format": "uuid",
+            "nullable": true
+          },
           "rawScore": {
             "type": "number"
           },
           "latePenaltyApplied": {
             "type": "number"
           },
+          "peerReviewScoreAvg": {
+            "type": "object",
+            "nullable": true
+          },
           "finalScore": {
             "type": "number"
+          },
+          "feedbackMarkdown": {
+            "type": "object",
+            "nullable": true
+          },
+          "rubricBreakdownJson": {
+            "nullable": true,
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RubricScoreBreakdownItemDto"
+            }
           },
           "isPublished": {
             "type": "boolean"
           },
           "gradedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
             "type": "string",
             "format": "date-time"
           }
@@ -9506,7 +9555,8 @@
           "latePenaltyApplied",
           "finalScore",
           "isPublished",
-          "gradedAt"
+          "gradedAt",
+          "updatedAt"
         ]
       },
       "ReceivedAnonymizedPeerReviewDto": {
@@ -9835,31 +9885,6 @@
           "annotationId"
         ]
       },
-      "RubricScoreBreakdownItemDto": {
-        "type": "object",
-        "properties": {
-          "criterionId": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "levelId": {
-            "type": "string"
-          },
-          "pointsAwarded": {
-            "type": "number",
-            "example": 35,
-            "minimum": 0
-          },
-          "comment": {
-            "type": "string",
-            "maxLength": 2000
-          }
-        },
-        "required": [
-          "criterionId",
-          "pointsAwarded"
-        ]
-      },
       "SubmitRubricGradeDto": {
         "type": "object",
         "properties": {
@@ -9944,6 +9969,10 @@
           "gradedAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
           }
         },
         "required": [
@@ -9954,7 +9983,8 @@
           "latePenaltyApplied",
           "finalScore",
           "isPublished",
-          "gradedAt"
+          "gradedAt",
+          "updatedAt"
         ]
       },
       "GradebookAssignmentColumnDto": {
