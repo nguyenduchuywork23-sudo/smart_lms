@@ -1,0 +1,1347 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Smart LMS — Automated EC2 Deployment, Rollback, Migration & SSM Suite (14 Cases)
+# ==============================================================================
+#   Case 1 : Happy-path sequential deploy + atomic 3-marker backup + zero canary leak
+#   Case 2 : Healthcheck HTTP 502 failure -> verified rollback of HEAD, Dockerfiles,
+#            active & `:previous` tags, running container image IDs, and HTTP 200
+#   Case 3 : Low disk space (< MIN_FREE_DISK_MB) -> clean pre-flight abort
+#   Case 4 : Failed `prisma migrate deploy` -> restores HEAD, Dockerfiles & `:previous`
+#            WITHOUT restarting live api/web containers
+#   Case 5 : SSM Document JSON schema/regex check & base migration gate
+#   Case 6 : SSM Document pre-extraction `origin/main` ancestry gate (`[SSM-FATAL]`)
+#   Case 7 : NOT NULL / immutability migration rules & dirty `_prisma_migrations` gate
+#   Case 8 : `die()` inside shell function + `SIGTERM` mid-deploy + `SIGKILL`
+#            persisted interrupted-deploy recovery (`--recover-interrupted` & startup)
+#   Case 9 : Fail-closed `psql` errors in `query_dirty_prisma_migrations` &
+#            `query_applied_prisma_migrations` (zero `|| true`)
+#   Case 10: `check-migration-safety.sh` fail-closed (`--base`, `--file`, unclosed `/*`),
+#            `git mv` rename detection, block-comment + optional-`COLUMN` DDL rules,
+#            and EC2 runtime gate across `PREV_COMMIT..DEPLOY_COMMIT_SHA`
+#   Case 11: Pre-arm `pg_dump` failure leaves `:previous` tags untouched; injected
+#            rollback verification failure logs `[CRITICAL: ROLLBACK_VERIFICATION_FAILED]`,
+#            never logs `[ROLLBACK_VERIFIED_OK]`, and retains `ROLLBACK_INCOMPLETE`
+#   Case 12: Mid-stream `pg_dump` failure leaves ZERO partial `pre-deploy-*.sql.gz`
+#            files; wrong DB (`gitea_db`, mismatch, missing LMS tables) fails closed
+#            in both `deploy-ec2.sh` and `restore-db-backup.sh`
+#   Case 13: Dirty tracked working tree & backward commit downgrade (`V2 -> V1`)
+#            blocked fail-closed in both `ssm-deploy-document.json` and `deploy-ec2.sh`
+#   Case 14: Programmatic audit of `ssm-deploy-document.json` & `ci-cd.yml` timeout
+#            hierarchy (`180 < 2400 < 2550 < 3000`), `AWS_MAX_ATTEMPTS=1`, and
+#            pre-dispatch `aws ssm list-commands` active-command guard
+# ==============================================================================
+set -Eeuo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+DEPLOY_SCRIPT="${REPO_ROOT}/docker/aws/deploy-ec2.sh"
+RESTORE_SCRIPT="${REPO_ROOT}/docker/aws/restore-db-backup.sh"
+MIGRATION_CHECK_SCRIPT="${REPO_ROOT}/docker/aws/check-migration-safety.sh"
+SSM_DOC_JSON="${REPO_ROOT}/docker/aws/ssm-deploy-document.json"
+WORKFLOW_YML="${REPO_ROOT}/.github/workflows/ci-cd.yml"
+
+to_node_path() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -w "$1"
+  else
+    printf '%s' "$1"
+  fi
+}
+
+assert_eq() {
+  local expected="$1"
+  local actual="$2"
+  local msg="$3"
+  if [[ "${expected}" != "${actual}" ]]; then
+    printf '[TEST FAIL] %s\n  expected: %s\n  actual  : %s\n' "${msg}" "${expected}" "${actual}" >&2
+    exit 1
+  fi
+}
+
+assert_contains() {
+  local haystack_file="$1"
+  local needle="$2"
+  local msg="$3"
+  if ! grep -Fq -- "${needle}" "${haystack_file}"; then
+    printf '[TEST FAIL] %s (missing "%s" in %s)\n' "${msg}" "${needle}" "${haystack_file}" >&2
+    cat "${haystack_file}" >&2 || true
+    exit 1
+  fi
+}
+
+assert_not_contains() {
+  local haystack_file="$1"
+  local needle="$2"
+  local msg="$3"
+  if grep -Fq -- "${needle}" "${haystack_file}"; then
+    printf '[TEST FAIL] %s (unexpected "%s" found in %s)\n' "${msg}" "${needle}" "${haystack_file}" >&2
+    cat "${haystack_file}" >&2 || true
+    exit 1
+  fi
+}
+
+SUITES_TMP="$(mktemp -d "${TMPDIR:-/tmp}/smartlms-deploy-tests.XXXXXXXX")"
+SERVER_PIDS=()
+
+cleanup_all() {
+  local pid
+  for pid in "${SERVER_PIDS[@]:-}"; do
+    if [[ -n "${pid}" ]]; then
+      kill "${pid}" >/dev/null 2>&1 || true
+      wait "${pid}" >/dev/null 2>&1 || true
+    fi
+  done
+  rm -rf "${SUITES_TMP}" >/dev/null 2>&1 || true
+}
+trap cleanup_all EXIT
+
+extract_ssm_ubuntu_script() {
+  local out_script="$1"
+  node - "$(to_node_path "${SSM_DOC_JSON}")" "$(to_node_path "${out_script}")" <<'EOF'
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const doc = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const lines = doc.mainSteps[0].inputs.runCommand;
+const startIdx = lines.findIndex((l) => l.includes('exec runuser -u ubuntu --'));
+assert.ok(startIdx >= 0, 'runuser line not found');
+const innerLines = lines.slice(startIdx + 1, lines.length - 1);
+fs.writeFileSync(process.argv[3], '#!/usr/bin/env bash\n' + innerLines.join('\n') + '\n', 'utf8');
+EOF
+  chmod +x "${out_script}"
+}
+
+create_case_fixture() {
+  local case_name="$1"
+  local fx="${SUITES_TMP}/${case_name}"
+  mkdir -p "${fx}/bin" "${fx}/poison-bin" "${fx}/config" "${fx}/backups" "${fx}/state"
+
+  cat > "${fx}/poison-bin/docker" <<EOF
+#!/usr/bin/env bash
+echo "BARE_DOCKER_BYPASS:\$*" >> "${fx}/state/bare_docker.log"
+echo "FATAL: bare docker called without sudo -n docker wrapper!" >&2
+exit 99
+EOF
+  chmod +x "${fx}/poison-bin/docker"
+
+  if ! command -v flock >/dev/null 2>&1; then
+    cat > "${fx}/poison-bin/flock" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    chmod +x "${fx}/poison-bin/flock"
+  fi
+
+  cat > "${fx}/state/images.db" <<'EOF'
+smart_lms-api=sha256:1111111111111111111111111111111111111111111111111111111111111111
+smart_lms-web=sha256:2222222222222222222222222222222222222222222222222222222222222222
+smartlms-rollback/api:previous=sha256:0000111100001111000011110000111100001111000011110000111100001111
+smartlms-rollback/web:previous=sha256:0000222200002222000022220000222200002222000022220000222200002222
+EOF
+  echo "sha256:1111111111111111111111111111111111111111111111111111111111111111" > "${fx}/state/running_api_id"
+  echo "sha256:2222222222222222222222222222222222222222222222222222222222222222" > "${fx}/state/running_web_id"
+  echo "200" > "${fx}/state/api_http_code"
+  echo "200" > "${fx}/state/web_http_code"
+  echo "smart_lms:4" > "${fx}/state/db_fingerprint"
+  echo "20260101000000_init" > "${fx}/state/migrations.db"
+  : > "${fx}/state/dirty_migrations.db"
+  : > "${fx}/state/docker_calls.log"
+  : > "${fx}/state/compose_calls.log"
+
+  cat > "${fx}/bin/mock-sudo-docker.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec 9>&- 2>/dev/null || true
+echo "sudo-n-docker \$*" >> "${fx}/state/docker_calls.log"
+
+lookup_img() {
+  local key="\$1"
+  grep -F "\${key}=" "${fx}/state/images.db" 2>/dev/null | tail -n 1 | cut -d '=' -f 2- || true
+}
+
+set_img() {
+  local key="\$1"
+  local val="\$2"
+  grep -Fv "\${key}=" "${fx}/state/images.db" > "${fx}/state/images.db.tmp" 2>/dev/null || true
+  mv -f "${fx}/state/images.db.tmp" "${fx}/state/images.db"
+  printf '%s=%s\n' "\${key}" "\${val}" >> "${fx}/state/images.db"
+}
+
+subcmd="\${1:-}"
+shift || true
+
+case "\${subcmd}" in
+  inspect)
+    fmt=""
+    if [[ "\${1:-}" == "-f" ]]; then
+      fmt="\$2"
+      shift 2
+    fi
+    target="\${1:-}"
+    case "\${fmt}" in
+      "{{.State.Running}}")
+        case "\${target}" in
+          smart_lms_postgres|smart_lms_redis|smart_lms_minio|smart_lms_gitea) echo "true" ;;
+          smart_lms_worker) echo "false" ;;
+          *) echo "true" ;;
+        esac
+        ;;
+      "{{.Config.Image}}")
+        case "\${target}" in
+          smart_lms_api) echo "smart_lms-api" ;;
+          smart_lms_web) echo "smart_lms-web" ;;
+          *) echo "" ;;
+        esac
+        ;;
+      "{{.Image}}")
+        case "\${target}" in
+          smart_lms_api) cat "${fx}/state/running_api_id" ;;
+          smart_lms_web) cat "${fx}/state/running_web_id" ;;
+          *) echo "" ;;
+        esac
+        ;;
+    esac
+    ;;
+  pull)
+    ref="\$1"
+    if [[ "\${SIMULATE_GHCR_PULL_OK:-0}" == "1" ]]; then
+      set_img "\${ref}" "sha256:cccc999999999999999999999999999999999999999999999999999999999999"
+      exit 0
+    fi
+    exit 1
+    ;;
+  tag)
+    src="\$1"
+    dst="\$2"
+    if [[ "\${FAIL_TAG_WEB_PREVIOUS:-0}" == "1" && "\${dst}" == "smartlms-rollback/web:previous" && "\${src}" == "sha256:2222222222222222222222222222222222222222222222222222222222222222" ]]; then
+      echo "simulated docker tag failure rotating web:previous" >&2
+      exit 1
+    fi
+    if [[ "\${FAIL_RESTORE_API_PREVIOUS:-0}" == "1" && "\${dst}" == "smartlms-rollback/api:previous" && "\${src}" == "sha256:0000111100001111000011110000111100001111000011110000111100001111" ]]; then
+      echo "simulated docker tag failure restoring api:previous during rollback" >&2
+      exit 1
+    fi
+    if [[ "\${src}" =~ ^sha256: ]]; then
+      resolved="\${src}"
+    else
+      resolved="\$(lookup_img "\${src}")"
+      [[ -z "\${resolved}" ]] && resolved="\${src}"
+    fi
+    set_img "\${dst}" "\${resolved}"
+    ;;
+  rmi)
+    tag_to_rm="\$1"
+    grep -Fv "\${tag_to_rm}=" "${fx}/state/images.db" > "${fx}/state/images.db.tmp" 2>/dev/null || true
+    mv -f "${fx}/state/images.db.tmp" "${fx}/state/images.db"
+    ;;
+  image)
+    img_sub="\${1:-}"
+    shift || true
+    if [[ "\${img_sub}" == "prune" ]]; then
+      exit 0
+    elif [[ "\${img_sub}" == "inspect" ]]; then
+      if [[ "\${1:-}" == "-f" ]]; then
+        fmt="\$2"
+        target="\${3:-}"
+        if [[ "\${fmt}" == *"org.opencontainers.image.revision"* ]]; then
+          echo "\${MOCK_GHCR_REVISION_LABEL:-wrong_revision_sha}"
+          exit 0
+        fi
+        if [[ "\${fmt}" == *"com.smartlms.next_public_api_url"* ]]; then
+          echo "\${MOCK_GHCR_URL_LABEL:-https://smart-lms.app/api/v1}"
+          exit 0
+        fi
+        val="\$(lookup_img "\${target}")"
+        if [[ -z "\${val}" ]]; then
+          exit 1
+        fi
+        if [[ "\${fmt}" == "{{.Id}}" ]]; then
+          echo "\${val}"
+          exit 0
+        fi
+      fi
+    fi
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+EOF
+  chmod +x "${fx}/bin/mock-sudo-docker.sh"
+
+  cat > "${fx}/config/compose.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec 9>&- 2>/dev/null || true
+echo "compose \$*" >> "${fx}/state/compose_calls.log"
+
+set_img() {
+  local key="\$1"
+  local val="\$2"
+  grep -Fv "\${key}=" "${fx}/state/images.db" > "${fx}/state/images.db.tmp" 2>/dev/null || true
+  mv -f "${fx}/state/images.db.tmp" "${fx}/state/images.db"
+  printf '%s=%s\n' "\${key}" "\${val}" >> "${fx}/state/images.db"
+}
+
+lookup_img() {
+  local key="\$1"
+  grep -F "\${key}=" "${fx}/state/images.db" 2>/dev/null | tail -n 1 | cut -d '=' -f 2- || true
+}
+
+cmd="\${1:-}"
+shift || true
+
+case "\${cmd}" in
+  exec)
+    full_args="\$*"
+    if [[ "\${full_args}" == *"pg_dump"* ]]; then
+      if [[ "\${SIMULATE_PG_DUMP_FAIL_PRE:-0}" == "1" ]]; then
+        echo "pg_dump: error: connection to database failed" >&2
+        exit 1
+      fi
+      printf -- '-- Smart LMS PostgreSQL database dump\n'
+      printf -- 'CREATE TABLE public."_prisma_migrations" (id character varying(36) NOT NULL, migration_name character varying(255) NOT NULL);\n'
+      printf -- 'CREATE TABLE public."User" (id uuid PRIMARY KEY, email text NOT NULL);\n'
+      printf -- 'CREATE TABLE public."AuditLog" (id uuid PRIMARY KEY, action text NOT NULL);\n'
+      printf -- 'CREATE TABLE public."CourseEnrollment" (id uuid PRIMARY KEY);\n'
+      if [[ "\${SIMULATE_PG_DUMP_FAIL_MIDSTREAM:-0}" == "1" ]]; then
+        echo "pg_dump: error: server closed the connection unexpectedly mid-stream" >&2
+        exit 1
+      fi
+      printf -- '-- Padding to exceed 200-byte compressed safety threshold: %0300d\n' 1
+      for n in 1 2 3 4 5 6 7 8; do
+        printf -- 'INSERT INTO public."User" VALUES ('\''22222222-2222-4222-8222-22222222222%d'\'', '\''user%d-%s@lms.edu'\'');\n' "\${n}" "\${n}" "\$(date +%s%N 2>/dev/null || echo 123456)"
+      done
+      printf -- '-- PostgreSQL database dump complete\n'
+    elif [[ "\${full_args}" == *"information_schema.tables"* ]]; then
+      if [[ "\${SIMULATE_DB_FINGERPRINT_ERROR:-0}" == "1" ]]; then
+        echo "psql: error: connection to server refused" >&2
+        exit 2
+      fi
+      cat "${fx}/state/db_fingerprint"
+    elif [[ "\${full_args}" == *"finished_at IS NULL"* ]]; then
+      if [[ "\${SIMULATE_DIRTY_QUERY_PSQL_ERROR:-0}" == "1" ]]; then
+        echo "psql: error: FATAL: database error querying _prisma_migrations" >&2
+        exit 2
+      fi
+      cat "${fx}/state/dirty_migrations.db"
+    elif [[ "\${full_args}" == *"finished_at IS NOT NULL"* ]]; then
+      if [[ "\${SIMULATE_APPLIED_QUERY_PSQL_ERROR:-0}" == "1" ]]; then
+        echo "psql: error: FATAL: lost connection querying applied _prisma_migrations" >&2
+        exit 2
+      fi
+      cat "${fx}/state/migrations.db"
+    elif [[ "\${full_args}" == *"pg_terminate_backend"* || "\${full_args}" == *"DROP SCHEMA IF EXISTS public"* ]]; then
+      exit 0
+    elif [[ "\${full_args}" == *"psql -v ON_ERROR_STOP=1"* ]]; then
+      cat >/dev/null || true
+      exit 0
+    fi
+    ;;
+  build)
+    last_arg="\${!#}"
+    if [[ "\${last_arg}" == "api" ]]; then
+      if [[ "\${SIMULATE_SIGKILL_ON_BUILD:-0}" == "1" ]]; then
+        kill -9 "\${PPID}" "\$\$"
+      fi
+      if [[ "\${SIMULATE_SIGTERM_ON_BUILD:-0}" == "1" ]]; then
+        kill -TERM "\${PPID}"
+        sleep 1
+        exit 143
+      fi
+      set_img "smart_lms-api" "sha256:aaaa999999999999999999999999999999999999999999999999999999999999"
+    elif [[ "\${last_arg}" == "web" ]]; then
+      if [[ "\$*" != *"NEXT_PUBLIC_API_URL=https://smart-lms.app/api/v1"* ]]; then
+        echo "Missing validated NEXT_PUBLIC_API_URL build-arg on web build!" >&2
+        exit 1
+      fi
+      set_img "smart_lms-web" "sha256:bbbb999999999999999999999999999999999999999999999999999999999999"
+    fi
+    ;;
+  run)
+    if [[ "\$*" == *"prisma migrate deploy"* ]]; then
+      if [[ "\${SIMULATE_MIGRATE_FAIL:-0}" == "1" ]]; then
+        echo "Error: P3018 A migration failed to apply." >&2
+        exit 1
+      fi
+      if [[ "\${SIMULATE_NEW_MIGRATION:-0}" == "1" ]]; then
+        echo "20261218010000_add_audit_index" >> "${fx}/state/migrations.db"
+      fi
+    fi
+    ;;
+  up)
+    last_arg="\${!#}"
+    if [[ "\${last_arg}" == "api" ]]; then
+      cur_api="\$(lookup_img "smart_lms-api")"
+      if [[ "\${SIMULATE_BROKEN_ROLLBACK_IMAGE_ID:-0}" == "1" && "\${cur_api}" == "sha256:1111111111111111111111111111111111111111111111111111111111111111" ]]; then
+        echo "sha256:deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef" > "${fx}/state/running_api_id"
+      else
+        echo "\${cur_api}" > "${fx}/state/running_api_id"
+      fi
+      if [[ "\${FAIL_NEW_API_HEALTH:-0}" == "1" && "\${cur_api}" == "sha256:aaaa999999999999999999999999999999999999999999999999999999999999" ]]; then
+        echo "502" > "${fx}/state/api_http_code"
+      elif [[ "\${FAIL_ROLLBACK_API_HEALTH:-0}" == "1" ]]; then
+        echo "503" > "${fx}/state/api_http_code"
+      else
+        echo "200" > "${fx}/state/api_http_code"
+      fi
+    elif [[ "\${last_arg}" == "web" ]]; then
+      cur_web="\$(lookup_img "smart_lms-web")"
+      echo "\${cur_web}" > "${fx}/state/running_web_id"
+      if [[ "\${FAIL_NEW_WEB_HEALTH:-0}" == "1" && "\${cur_web}" == "sha256:bbbb999999999999999999999999999999999999999999999999999999999999" ]]; then
+        echo "500" > "${fx}/state/web_http_code"
+      else
+        echo "200" > "${fx}/state/web_http_code"
+      fi
+    fi
+    ;;
+  stop)
+    exit 0
+    ;;
+  ps)
+    echo "NAME              STATUS"
+    echo "smart_lms_api     Up (healthy)"
+    echo "smart_lms_web     Up (healthy)"
+    ;;
+esac
+EOF
+  chmod 700 "${fx}/config/compose.sh"
+
+  # Runtime-generated non-secret canary values to verify production.env values never leak
+  local mock_canary_val
+  mock_canary_val="canary_$(date +%s)_$$_${case_name}"
+  echo "${mock_canary_val}" > "${fx}/state/canary_val"
+
+  cat > "${fx}/config/production.env" <<EOF
+NODE_ENV=production
+DATABASE_URL=postgresql://lms_user@127.0.0.1:5432/smart_lms?schema=public
+POSTGRES_DB=smart_lms
+POSTGRES_USER=lms_user
+NEXT_PUBLIC_API_URL=https://smart-lms.app/api/v1
+RUNTIME_ENV_CANARY=${mock_canary_val}
+EOF
+  chmod 600 "${fx}/config/production.env"
+
+  echo "services: {}" > "${fx}/config/compose.runtime.yml"
+  echo "# PRE_DEPLOY_RUNTIME_API_DOCKERFILE_V1" > "${fx}/config/api.Dockerfile"
+  echo "# PRE_DEPLOY_RUNTIME_WEB_DOCKERFILE_V1" > "${fx}/config/web.Dockerfile"
+  chmod 600 "${fx}/config/api.Dockerfile" "${fx}/config/web.Dockerfile"
+
+  git init --bare -q "${fx}/origin.git"
+  git -C "${fx}/origin.git" symbolic-ref HEAD refs/heads/main
+  git init -q "${fx}/seed-repo"
+  (
+    cd "${fx}/seed-repo"
+    git config core.autocrlf false
+    git config user.email "ci@smart-lms.app"
+    git config user.name "Smart LMS CI"
+    git checkout -q -b main
+    mkdir -p docker/aws apps/api/prisma/migrations/20260101000000_init
+    echo 'CREATE TABLE "User" ("id" TEXT PRIMARY KEY);' > apps/api/prisma/migrations/20260101000000_init/migration.sql
+    echo "# REPO_API_DOCKERFILE_V1" > docker/api.Dockerfile
+    echo "# REPO_WEB_DOCKERFILE_V1" > docker/web.Dockerfile
+    cp "${DEPLOY_SCRIPT}" docker/aws/deploy-ec2.sh
+    cp "${RESTORE_SCRIPT}" docker/aws/restore-db-backup.sh
+    cp "${MIGRATION_CHECK_SCRIPT}" docker/aws/check-migration-safety.sh
+    git add .
+    git commit -q -m "release v1 (prev)"
+    git rev-parse HEAD > "${fx}/state/prev_commit"
+
+    echo "# REPO_API_DOCKERFILE_V2_NODE22" > docker/api.Dockerfile
+    echo "# REPO_WEB_DOCKERFILE_V2_NODE22" > docker/web.Dockerfile
+    echo "v2" > release.txt
+    git add .
+    git commit -q -m "release v2 (target)"
+    git rev-parse HEAD > "${fx}/state/new_commit"
+
+    git remote add origin "${fx}/origin.git"
+    git push -q -u origin main
+  )
+
+  git -c core.autocrlf=false clone -q -b main "${fx}/origin.git" "${fx}/app"
+  (
+    cd "${fx}/app"
+    git config core.autocrlf false
+    git checkout -q "$(cat "${fx}/state/prev_commit")"
+  )
+
+  cat > "${fx}/mock-server.js" <<'EOF'
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const stateDir = process.argv[2];
+const portFile = path.join(stateDir, 'http_port');
+
+const server = http.createServer((req, res) => {
+  if (req.url === '/api/v1/health') {
+    const code = Number(fs.readFileSync(path.join(stateDir, 'api_http_code'), 'utf8').trim()) || 500;
+    res.writeHead(code, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ status: code === 200 ? 'ok' : 'error' }));
+    return;
+  }
+  if (req.url === '/api/health' || req.url === '/login') {
+    const code = Number(fs.readFileSync(path.join(stateDir, 'web_http_code'), 'utf8').trim()) || 500;
+    res.writeHead(code, { 'Content-Type': 'text/plain' });
+    res.end(code === 200 ? 'OK' : 'WEB_ERROR');
+    return;
+  }
+  res.writeHead(404);
+  res.end('Not Found');
+});
+
+server.listen(0, '127.0.0.1', () => {
+  const addr = server.address();
+  fs.writeFileSync(portFile, String(addr.port), 'utf8');
+});
+EOF
+
+  node "$(to_node_path "${fx}/mock-server.js")" "$(to_node_path "${fx}/state")" &
+  SERVER_PIDS+=("$!")
+
+  for _ in $(seq 1 50); do
+    [[ -s "${fx}/state/http_port" ]] && break
+    sleep 0.1
+  done
+  [[ -s "${fx}/state/http_port" ]] || { echo "Mock HTTP server failed to bind" >&2; exit 1; }
+}
+
+run_deploy_in_fixture() {
+  local fx="$1"
+  local target_arg="$2"
+  shift 2
+  local port
+  port="$(cat "${fx}/state/http_port")"
+
+  env \
+    PATH="${fx}/poison-bin:${PATH}" \
+    SMARTLMS_TEST_MODE="1" \
+    SMARTLMS_DOCKER_CMD="${fx}/bin/mock-sudo-docker.sh" \
+    AWS_APP_DIR="${fx}/app" \
+    PROD_ENV_FILE="${fx}/config/production.env" \
+    RUNTIME_CONFIG_DIR="${fx}/config" \
+    COMPOSE_WRAPPER="${fx}/config/compose.sh" \
+    BACKUP_DIR="${fx}/backups" \
+    DEPLOY_LOCK_FILE="${fx}/deploy.lock" \
+    MIN_FREE_DISK_MB="100" \
+    SMARTLMS_FAKE_FREE_DISK_MB="8192" \
+    BACKUP_KEEP_COUNT="2" \
+    HEALTH_TIMEOUT_SEC="3" \
+    ROLLBACK_HEALTH_TIMEOUT_SEC="3" \
+    HEALTH_POLL_INTERVAL_SEC="1" \
+    API_HEALTH_URL="http://127.0.0.1:${port}/api/v1/health" \
+    WEB_HEALTH_URL="http://127.0.0.1:${port}/api/health" \
+    WEB_LOGIN_URL="http://127.0.0.1:${port}/login" \
+    "$@" \
+    bash "${DEPLOY_SCRIPT}" "${target_arg}" > "${fx}/state/deploy.out" 2>&1
+}
+
+# ==============================================================================
+# CASE 1: Happy-Path Sequential Deploy
+# ==============================================================================
+echo "=== [Case 1/14] Happy-path sequential deploy (atomic backup, runtime Dockerfile sync, :previous rotation, HTTP 200, zero canary leak) ==="
+create_case_fixture "case1"
+FX1="${SUITES_TMP}/case1"
+PREV1="$(cat "${FX1}/state/prev_commit")"
+NEW1="$(cat "${FX1}/state/new_commit")"
+CANARY1="$(cat "${FX1}/state/canary_val")"
+
+# Runtime-assembled URL token to prove user:token@host parsing works & never leaks
+RT_DB_TOK="rtdb_$(date +%s)_$$"
+sed -i "s|lms_user@127.0.0.1|lms_user:${RT_DB_TOK}@127.0.0.1|" "${FX1}/config/production.env"
+
+printf 'old1' | gzip -9 > "${FX1}/backups/pre-deploy-20260101T000001Z-aaaaaaaa.sql.gz"
+touch -t 202601010001 "${FX1}/backups/pre-deploy-20260101T000001Z-aaaaaaaa.sql.gz" 2>/dev/null || true
+sleep 1
+printf 'old2' | gzip -9 > "${FX1}/backups/pre-deploy-20260101T000002Z-bbbbbbbb.sql.gz"
+touch -t 202601010002 "${FX1}/backups/pre-deploy-20260101T000002Z-bbbbbbbb.sql.gz" 2>/dev/null || true
+
+if ! run_deploy_in_fixture "${FX1}" "${NEW1}"; then
+  echo "[TEST FAIL] Case 1 deploy-ec2.sh exited non-zero! deploy.out:" >&2
+  cat "${FX1}/state/deploy.out" >&2 || true
+  exit 1
+fi
+
+assert_eq "${NEW1}" "$(git -C "${FX1}/app" rev-parse HEAD)" "Case 1: APP_DIR HEAD must advance to NEW_COMMIT"
+assert_contains "${FX1}/state/deploy.out" "PREV_COMMIT=${PREV1:0:8} -> TARGET=${NEW1:0:8}" "Case 1: PREV_COMMIT recorded BEFORE git checkout"
+[[ ! -f "${FX1}/state/bare_docker.log" ]] || { echo "Case 1: bare docker was invoked!" >&2; exit 1; }
+[[ ! -f "${FX1}/config/deploy-in-progress.state" ]] || { echo "Case 1: deploy-in-progress.state must be removed after success!" >&2; exit 1; }
+[[ ! -d "${FX1}/config/.rollback-stage" ]] || { echo "Case 1: .rollback-stage must be removed after success!" >&2; exit 1; }
+assert_contains "${FX1}/state/images.db" "smartlms-rollback/api:previous=sha256:1111111111111111111111111111111111111111111111111111111111111111" "Case 1: :previous api rollback image preserved"
+assert_contains "${FX1}/state/images.db" "smartlms-rollback/web:previous=sha256:2222222222222222222222222222222222222222222222222222222222222222" "Case 1: :previous web rollback image preserved"
+assert_not_contains "${FX1}/state/images.db" "smartlms-rollback/api:n-2=" "Case 1: temporary :n-2 rollback tag cleaned up"
+assert_eq "# REPO_API_DOCKERFILE_V2_NODE22" "$(cat "${FX1}/config/api.Dockerfile")" "Case 1: runtime api.Dockerfile synced to v2"
+assert_eq "# REPO_WEB_DOCKERFILE_V2_NODE22" "$(cat "${FX1}/config/web.Dockerfile")" "Case 1: runtime web.Dockerfile synced to v2"
+
+BACKUP_FILES_C1=("${FX1}/backups"/pre-deploy-*.sql.gz)
+assert_eq "2" "${#BACKUP_FILES_C1[@]}" "Case 1: backup retention kept exactly BACKUP_KEEP_COUNT=2 backups"
+[[ ! -f "${FX1}/backups/pre-deploy-20260101T000001Z-aaaaaaaa.sql.gz" ]] || { echo "Case 1: oldest backup was not pruned!" >&2; exit 1; }
+
+NEWEST_BACKUP_C1="$(ls -1t "${FX1}/backups"/pre-deploy-*.sql.gz | head -n 1)"
+gzip -t "${NEWEST_BACKUP_C1}"
+if [[ "$(uname -s)" == "Linux" ]]; then
+  assert_eq "700" "$(stat -c '%a' "${FX1}/backups")" "Case 1: BACKUP_DIR mode must be 0700"
+  assert_eq "600" "$(stat -c '%a' "${NEWEST_BACKUP_C1}")" "Case 1: backup .sql.gz mode must be 0600"
+fi
+assert_not_contains "${FX1}/state/deploy.out" "${CANARY1}" "Case 1: production.env canary must never appear in logs"
+assert_not_contains "${FX1}/state/deploy.out" "${RT_DB_TOK}" "Case 1: DATABASE_URL credential token must never appear in logs"
+echo "  -> Case 1 PASSED"
+
+# ==============================================================================
+# CASE 2: Healthcheck HTTP 502 Failure -> Verified Rollback
+# ==============================================================================
+echo "=== [Case 2/14] Healthcheck HTTP 502 failure -> step-by-step verified rollback ([ROLLBACK_VERIFIED_OK]) ==="
+create_case_fixture "case2"
+FX2="${SUITES_TMP}/case2"
+PREV2="$(cat "${FX2}/state/prev_commit")"
+NEW2="$(cat "${FX2}/state/new_commit")"
+
+if run_deploy_in_fixture "${FX2}" "${NEW2}" FAIL_NEW_API_HEALTH="1"; then
+  echo "[TEST FAIL] Case 2: expected deploy-ec2.sh to fail on HTTP 502 healthcheck!" >&2
+  exit 1
+fi
+
+assert_eq "${PREV2}" "$(git -C "${FX2}/app" rev-parse HEAD)" "Case 2: HEAD must roll back to PREV_COMMIT"
+assert_eq "# PRE_DEPLOY_RUNTIME_API_DOCKERFILE_V1" "$(cat "${FX2}/config/api.Dockerfile")" "Case 2: runtime api.Dockerfile rolled back"
+assert_eq "# PRE_DEPLOY_RUNTIME_WEB_DOCKERFILE_V1" "$(cat "${FX2}/config/web.Dockerfile")" "Case 2: runtime web.Dockerfile rolled back"
+assert_eq "sha256:1111111111111111111111111111111111111111111111111111111111111111" "$(cat "${FX2}/state/running_api_id")" "Case 2: running api container restored to PREV_API_ID"
+assert_contains "${FX2}/state/images.db" "smartlms-rollback/api:previous=sha256:0000111100001111000011110000111100001111000011110000111100001111" "Case 2: :n-2 restored back into :previous"
+assert_contains "${FX2}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 2: verified rollback logged [ROLLBACK_VERIFIED_OK]"
+[[ ! -f "${FX2}/config/deploy-in-progress.state" ]] || { echo "Case 2: deploy-in-progress.state must be removed after verified rollback!" >&2; exit 1; }
+echo "  -> Case 2 PASSED"
+
+# ==============================================================================
+# CASE 3: Low Disk Space (< MIN_FREE_DISK_MB) -> Clean Pre-Flight Abort
+# ==============================================================================
+echo "=== [Case 3/14] Low disk space (< MIN_FREE_DISK_MB) -> aborts before touching backups, tags, or HEAD ==="
+create_case_fixture "case3"
+FX3="${SUITES_TMP}/case3"
+PREV3="$(cat "${FX3}/state/prev_commit")"
+NEW3="$(cat "${FX3}/state/new_commit")"
+
+if run_deploy_in_fixture "${FX3}" "${NEW3}" MIN_FREE_DISK_MB="4096" SMARTLMS_FAKE_FREE_DISK_MB="1024"; then
+  echo "[TEST FAIL] Case 3: expected deploy-ec2.sh to abort when free disk < MIN_FREE_DISK_MB!" >&2
+  exit 1
+fi
+
+assert_eq "${PREV3}" "$(git -C "${FX3}/app" rev-parse HEAD)" "Case 3: HEAD untouched"
+assert_not_contains "${FX3}/state/compose_calls.log" "pg_dump" "Case 3: zero pg_dump executed on low-disk abort"
+assert_contains "${FX3}/state/deploy.out" "Insufficient free disk space" "Case 3: clear disk error logged"
+echo "  -> Case 3 PASSED"
+
+# ==============================================================================
+# CASE 4: Failed `prisma migrate deploy` -> Restores Without Restarting Live Containers
+# ==============================================================================
+echo "=== [Case 4/14] Failed prisma migrate deploy -> restores HEAD, Dockerfiles & :previous without restarting live api/web ==="
+create_case_fixture "case4"
+FX4="${SUITES_TMP}/case4"
+PREV4="$(cat "${FX4}/state/prev_commit")"
+NEW4="$(cat "${FX4}/state/new_commit")"
+
+if run_deploy_in_fixture "${FX4}" "${NEW4}" SIMULATE_MIGRATE_FAIL="1"; then
+  echo "[TEST FAIL] Case 4: expected deploy-ec2.sh to abort when prisma migrate deploy fails!" >&2
+  exit 1
+fi
+
+assert_eq "${PREV4}" "$(git -C "${FX4}/app" rev-parse HEAD)" "Case 4: HEAD restored to PREV_COMMIT"
+assert_eq "# PRE_DEPLOY_RUNTIME_API_DOCKERFILE_V1" "$(cat "${FX4}/config/api.Dockerfile")" "Case 4: runtime api.Dockerfile restored"
+assert_contains "${FX4}/state/images.db" "smartlms-rollback/api:previous=sha256:0000111100001111000011110000111100001111000011110000111100001111" "Case 4: :n-2 restored back into :previous"
+assert_not_contains "${FX4}/state/compose_calls.log" "compose up" "Case 4: running api/web containers NOT restarted"
+assert_contains "${FX4}/state/deploy.out" "prisma migrate resolve --rolled-back" "Case 4: logs prisma migrate resolve instructions"
+assert_contains "${FX4}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 4: verified rollback logged"
+echo "  -> Case 4 PASSED"
+
+# ==============================================================================
+# CASE 5: SSM Document JSON Schema/Regex Validation & Base Migration Gate
+# ==============================================================================
+echo "=== [Case 5/14] SSM Document JSON schema/regex validation & base check-migration-safety.sh verification ==="
+node - "$(to_node_path "${SSM_DOC_JSON}")" <<'EOF'
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+
+const doc = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+assert.equal(doc.schemaVersion, '2.2', 'SSM document must use schemaVersion 2.2');
+const params = doc.parameters;
+assert.deepEqual(Object.keys(params).sort(), ['ApiImageDigest', 'CommitSha', 'ImageStrategy', 'WebImageDigest']);
+
+const shaRe = new RegExp(params.CommitSha.allowedPattern);
+assert.equal(shaRe.test('0123456789abcdef0123456789abcdef01234567'), true);
+assert.equal(shaRe.test('0123456789ABCDEF0123456789ABCDEF01234567'), false);
+assert.equal(shaRe.test('0123456; rm -rf /'), false);
+
+assert.deepEqual(params.ImageStrategy.allowedValues, ['build', 'ghcr']);
+assert.equal(params.ImageStrategy.default, 'build');
+
+const digestRe = new RegExp(params.ApiImageDigest.allowedPattern);
+assert.equal(digestRe.test(''), true);
+assert.equal(digestRe.test('sha256:' + 'a'.repeat(64)), true);
+assert.equal(digestRe.test('$(whoami)'), false);
+
+const cmds = doc.mainSteps[0].inputs.runCommand.join('\n');
+assert.equal(cmds.includes('runuser -u ubuntu --'), true, 'Must execute deployment as ubuntu via runuser');
+assert.equal(/git\s+(pull|checkout|reset)/.test(cmds), false, 'SSM wrapper must NOT mutate HEAD before deploy-ec2.sh starts');
+assert.equal(cmds.includes('[SSM-FATAL]'), true, 'SSM wrapper must include [SSM-FATAL] pre-extraction gate');
+EOF
+
+SAFE_SQL="${SUITES_TMP}/safe_migration.sql"
+UNSAFE_SQL="${SUITES_TMP}/unsafe_migration.sql"
+APPROVED_SQL="${SUITES_TMP}/approved_migration.sql"
+
+echo 'ALTER TABLE "User" ADD COLUMN "preferredLocale" VARCHAR(16);' > "${SAFE_SQL}"
+echo 'ALTER TABLE "User" DROP COLUMN "legacyField";' > "${UNSAFE_SQL}"
+printf -- '-- expand-contract-approved: phase 2 cleanup\nALTER TABLE "User" DROP COLUMN "legacyField";\n' > "${APPROVED_SQL}"
+
+bash "${MIGRATION_CHECK_SCRIPT}" --file "${SAFE_SQL}" >/dev/null
+if bash "${MIGRATION_CHECK_SCRIPT}" --file "${UNSAFE_SQL}" >/dev/null 2>&1; then
+  echo "[TEST FAIL] Case 5: check-migration-safety.sh must fail on unapproved DROP COLUMN!" >&2
+  exit 1
+fi
+bash "${MIGRATION_CHECK_SCRIPT}" --file "${APPROVED_SQL}" >/dev/null
+echo "  -> Case 5 PASSED"
+
+# ==============================================================================
+# CASE 6: SSM Document Pre-Extraction `origin/main` Gate Execution
+# ==============================================================================
+echo "=== [Case 6/14] SSM Document pre-extraction origin/main check blocks unmerged feature commit & allows origin/main commit ==="
+FX6="${SUITES_TMP}/case6"
+mkdir -p "${FX6}"
+SSM_UBUNTU_SCRIPT="${FX6}/extracted-ssm-ubuntu.sh"
+extract_ssm_ubuntu_script "${SSM_UBUNTU_SCRIPT}"
+
+git init --bare -q "${FX6}/origin.git"
+git -C "${FX6}/origin.git" symbolic-ref HEAD refs/heads/main
+git init -q "${FX6}/seed"
+(
+  cd "${FX6}/seed"
+  git config core.autocrlf false
+  git config user.email "ci@smart-lms.app"
+  git config user.name "Smart LMS CI"
+  git checkout -q -b main
+  mkdir -p docker/aws
+  cat > docker/aws/deploy-ec2.sh <<'EOF'
+#!/usr/bin/env bash
+echo "STUB_DEPLOY_EXECUTED:TARGET=$1:CURRENT_HEAD=$(git rev-parse HEAD)"
+EOF
+  chmod +x docker/aws/deploy-ec2.sh
+  git add .
+  git commit -q -m "main v1"
+  git rev-parse HEAD > "${FX6}/main_v1_sha"
+
+  echo "v2" > main_v2.txt
+  git add .
+  git commit -q -m "main v2"
+  git rev-parse HEAD > "${FX6}/main_v2_sha"
+  git remote add origin "${FX6}/origin.git"
+  git push -q -u origin main
+
+  git checkout -q -b rogue-feature "$(cat "${FX6}/main_v1_sha")"
+  cat > docker/aws/deploy-ec2.sh <<EOF
+#!/usr/bin/env bash
+echo "ROGUE_DEPLOY_EXTRACTED" > "${FX6}/rogue_extracted_marker"
+exit 0
+EOF
+  git add .
+  git commit -q -m "unmerged rogue feature commit"
+  git rev-parse HEAD > "${FX6}/rogue_sha"
+  git push -q origin rogue-feature
+)
+
+git -c core.autocrlf=false clone -q -b main "${FX6}/origin.git" "${FX6}/app"
+(
+  cd "${FX6}/app"
+  git config core.autocrlf false
+  git fetch -q origin rogue-feature
+  git checkout -q "$(cat "${FX6}/main_v1_sha")"
+)
+
+MAIN_V1_6="$(cat "${FX6}/main_v1_sha")"
+MAIN_V2_6="$(cat "${FX6}/main_v2_sha")"
+ROGUE_6="$(cat "${FX6}/rogue_sha")"
+
+if env SMARTLMS_SSM_APP_DIR="${FX6}/app" COMMIT_SHA="${ROGUE_6}" IMAGE_STRATEGY="build" API_IMAGE_DIGEST="" WEB_IMAGE_DIGEST="" \
+  bash "${SSM_UBUNTU_SCRIPT}" > "${FX6}/rogue.out" 2>&1; then
+  echo "[TEST FAIL] Case 6: SSM pre-extraction check must reject unmerged feature commit!" >&2
+  exit 1
+fi
+
+assert_contains "${FX6}/rogue.out" "[SSM-FATAL]" "Case 6: logs [SSM-FATAL] on non-main commit"
+[[ ! -f "${FX6}/rogue_extracted_marker" ]] || { echo "[TEST FAIL] Case 6: rogue deploy-ec2.sh was extracted!" >&2; exit 1; }
+assert_eq "${MAIN_V1_6}" "$(git -C "${FX6}/app" rev-parse HEAD)" "Case 6: HEAD untouched after [SSM-FATAL] abort"
+
+env SMARTLMS_SSM_APP_DIR="${FX6}/app" COMMIT_SHA="${MAIN_V2_6}" IMAGE_STRATEGY="build" API_IMAGE_DIGEST="" WEB_IMAGE_DIGEST="" \
+  bash "${SSM_UBUNTU_SCRIPT}" > "${FX6}/valid.out" 2>&1
+assert_contains "${FX6}/valid.out" "STUB_DEPLOY_EXECUTED:TARGET=${MAIN_V2_6}:CURRENT_HEAD=${MAIN_V1_6}" "Case 6: valid origin/main commit extracts deploy-ec2.sh"
+echo "  -> Case 6 PASSED"
+
+# ==============================================================================
+# CASE 7: NOT NULL Migration Rules, Immutable Historical Migrations & Dirty Pre-Flight
+# ==============================================================================
+echo "=== [Case 7/14] Migration NOT NULL / immutability rules & deploy-ec2.sh dirty _prisma_migrations pre-flight ==="
+FX7_SQL="${SUITES_TMP}/case7_sql"
+mkdir -p "${FX7_SQL}"
+
+echo 'ALTER TABLE "Submission" ADD COLUMN "strictCode" VARCHAR(32) NOT NULL;' > "${FX7_SQL}/add_notnull_no_default.sql"
+echo 'ALTER TABLE "Submission" ALTER COLUMN "groupCode" SET NOT NULL;' > "${FX7_SQL}/alter_set_notnull.sql"
+echo 'ALTER TABLE "Submission" ADD COLUMN "safeFlag" BOOLEAN NOT NULL DEFAULT false;' > "${FX7_SQL}/add_notnull_with_default.sql"
+
+if bash "${MIGRATION_CHECK_SCRIPT}" --file "${FX7_SQL}/add_notnull_no_default.sql" >/dev/null 2>&1; then
+  echo "[TEST FAIL] Case 7: ADD COLUMN ... NOT NULL without DEFAULT must be blocked!" >&2
+  exit 1
+fi
+if bash "${MIGRATION_CHECK_SCRIPT}" --file "${FX7_SQL}/alter_set_notnull.sql" >/dev/null 2>&1; then
+  echo "[TEST FAIL] Case 7: ALTER COLUMN ... SET NOT NULL must be blocked!" >&2
+  exit 1
+fi
+bash "${MIGRATION_CHECK_SCRIPT}" --file "${FX7_SQL}/add_notnull_with_default.sql" >/dev/null
+
+git init -q "${FX7_SQL}/mig-repo"
+(
+  cd "${FX7_SQL}/mig-repo"
+  git config core.autocrlf false
+  git config user.email "ci@smart-lms.app"
+  git config user.name "Smart LMS CI"
+  git checkout -q -b main
+  mkdir -p apps/api/prisma/migrations/20260101_init
+  echo 'CREATE TABLE "T" ("id" TEXT PRIMARY KEY);' > apps/api/prisma/migrations/20260101_init/migration.sql
+  git add .
+  git commit -q -m "base migration"
+  git checkout -q -b bad-edit
+  echo 'CREATE TABLE "T" ("id" TEXT PRIMARY KEY, "tampered" INT);' > apps/api/prisma/migrations/20260101_init/migration.sql
+  git add .
+  git commit -q -m "tampered existing migration"
+  if bash "${MIGRATION_CHECK_SCRIPT}" --base main >/dev/null 2>&1; then
+    echo "[TEST FAIL] Case 7: modifying an existing historical migration.sql must fail!" >&2
+    exit 1
+  fi
+)
+
+create_case_fixture "case7_dirty"
+FX7D="${SUITES_TMP}/case7_dirty"
+PREV7D="$(cat "${FX7D}/state/prev_commit")"
+NEW7D="$(cat "${FX7D}/state/new_commit")"
+echo "20261218_broken_unfinished_migration" > "${FX7D}/state/dirty_migrations.db"
+
+if run_deploy_in_fixture "${FX7D}" "${NEW7D}"; then
+  echo "[TEST FAIL] Case 7: deploy-ec2.sh must fail fast on dirty unfinished _prisma_migrations!" >&2
+  exit 1
+fi
+
+assert_contains "${FX7D}/state/deploy.out" "[PREFLIGHT: DIRTY_PRISMA_MIGRATION]" "Case 7: logs [PREFLIGHT: DIRTY_PRISMA_MIGRATION]"
+assert_eq "${PREV7D}" "$(git -C "${FX7D}/app" rev-parse HEAD)" "Case 7: HEAD untouched on dirty migration abort"
+assert_not_contains "${FX7D}/state/compose_calls.log" "pg_dump" "Case 7: fails fast before pg_dump backup"
+echo "  -> Case 7 PASSED"
+
+# ==============================================================================
+# CASE 8: `die()` Inside Shell Function + `SIGTERM` Mid-Deploy + Persisted Recovery
+# ==============================================================================
+echo "=== [Case 8/14] die() inside shell function + SIGTERM mid-deploy + SIGKILL persisted --recover-interrupted & startup auto-recovery ==="
+# 8a: `die()` called inside `if try_pull_and_verify_ghcr_images; then` AFTER checkout & Dockerfile sync
+create_case_fixture "case8_die"
+FX8A="${SUITES_TMP}/case8_die"
+PREV8A="$(cat "${FX8A}/state/prev_commit")"
+NEW8A="$(cat "${FX8A}/state/new_commit")"
+
+if run_deploy_in_fixture "${FX8A}" "${NEW8A}" IMAGE_STRATEGY="ghcr" SIMULATE_GHCR_PULL_OK="1" MOCK_GHCR_REVISION_LABEL="0000000000000000000000000000000000000000"; then
+  echo "[TEST FAIL] Case 8a: expected deploy-ec2.sh to abort on GHCR OCI revision label mismatch!" >&2
+  exit 1
+fi
+assert_contains "${FX8A}/state/deploy.out" "GHCR OCI revision label mismatch" "Case 8a: die() triggered inside shell function"
+assert_contains "${FX8A}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 8a: unified EXIT trap rolled back cleanly after die() in if-guarded function"
+assert_eq "${PREV8A}" "$(git -C "${FX8A}/app" rev-parse HEAD)" "Case 8a: HEAD restored to PREV_COMMIT"
+assert_eq "# PRE_DEPLOY_RUNTIME_API_DOCKERFILE_V1" "$(cat "${FX8A}/config/api.Dockerfile")" "Case 8a: runtime api.Dockerfile restored"
+assert_contains "${FX8A}/state/images.db" "smartlms-rollback/api:previous=sha256:0000111100001111000011110000111100001111000011110000111100001111" "Case 8a: :previous tag restored"
+
+# 8b: Real `SIGTERM` received mid-deploy during `compose.sh build api` AFTER checkout & Dockerfile sync
+create_case_fixture "case8_sigterm"
+FX8B="${SUITES_TMP}/case8_sigterm"
+PREV8B="$(cat "${FX8B}/state/prev_commit")"
+NEW8B="$(cat "${FX8B}/state/new_commit")"
+
+if run_deploy_in_fixture "${FX8B}" "${NEW8B}" SIMULATE_SIGTERM_ON_BUILD="1"; then
+  echo "[TEST FAIL] Case 8b: expected deploy-ec2.sh to exit non-zero on SIGTERM!" >&2
+  exit 1
+fi
+assert_contains "${FX8B}/state/deploy.out" "Received SIGTERM" "Case 8b: caught SIGTERM via signal trap"
+assert_contains "${FX8B}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 8b: completed verified rollback on SIGTERM"
+assert_eq "${PREV8B}" "$(git -C "${FX8B}/app" rev-parse HEAD)" "Case 8b: HEAD restored to PREV_COMMIT after SIGTERM"
+assert_eq "# PRE_DEPLOY_RUNTIME_API_DOCKERFILE_V1" "$(cat "${FX8B}/config/api.Dockerfile")" "Case 8b: runtime api.Dockerfile restored after SIGTERM"
+
+# 8c: Real `SIGKILL` (`kill -9`) mid-deploy leaving persisted state -> `--recover-interrupted` & startup auto-recovery
+create_case_fixture "case8_sigkill"
+FX8C="${SUITES_TMP}/case8_sigkill"
+PREV8C="$(cat "${FX8C}/state/prev_commit")"
+NEW8C="$(cat "${FX8C}/state/new_commit")"
+
+set +e
+run_deploy_in_fixture "${FX8C}" "${NEW8C}" SIMULATE_SIGKILL_ON_BUILD="1"
+SIGKILL_RC=$?
+set -e
+if [[ "${SIGKILL_RC}" -eq 0 ]]; then
+  echo "[TEST FAIL] Case 8c: expected SIGKILLed deploy-ec2.sh to exit non-zero!" >&2
+  exit 1
+fi
+
+# Confirm half-deployed broken state exists on disk before recovery
+assert_eq "${NEW8C}" "$(git -C "${FX8C}/app" rev-parse HEAD)" "Case 8c: after SIGKILL, HEAD is stuck at half-deployed NEW_COMMIT"
+assert_eq "# REPO_API_DOCKERFILE_V2_NODE22" "$(cat "${FX8C}/config/api.Dockerfile")" "Case 8c: after SIGKILL, runtime api.Dockerfile is stuck at V2"
+[[ -f "${FX8C}/config/deploy-in-progress.state" ]] || { echo "[TEST FAIL] Case 8c: deploy-in-progress.state missing after SIGKILL!" >&2; exit 1; }
+
+# Save copies of persisted state + stage dir so we can test BOTH explicit `--recover-interrupted` AND startup auto-recovery + MIGRATION_IN_FLIGHT block!
+cp -p "${FX8C}/config/deploy-in-progress.state" "${FX8C}/state/saved_state.copy"
+cp -rp "${FX8C}/config/.rollback-stage" "${FX8C}/state/saved_stage.copy"
+
+# 8c-1: Explicit `--recover-interrupted`
+if ! run_deploy_in_fixture "${FX8C}" "--recover-interrupted"; then
+  echo "[TEST FAIL] Case 8c-1: deploy-ec2.sh --recover-interrupted failed!" >&2
+  cat "${FX8C}/state/deploy.out" >&2 || true
+  exit 1
+fi
+assert_eq "${PREV8C}" "$(git -C "${FX8C}/app" rev-parse HEAD)" "Case 8c-1: --recover-interrupted restored PREV_COMMIT"
+assert_eq "# PRE_DEPLOY_RUNTIME_API_DOCKERFILE_V1" "$(cat "${FX8C}/config/api.Dockerfile")" "Case 8c-1: --recover-interrupted restored V1 api.Dockerfile"
+assert_contains "${FX8C}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 8c-1: --recover-interrupted verified all post-conditions"
+[[ ! -f "${FX8C}/config/deploy-in-progress.state" ]] || { echo "[TEST FAIL] Case 8c-1: deploy-in-progress.state not cleaned up!" >&2; exit 1; }
+
+# 8c-2: Restore half-deployed state & run normal `deploy-ec2.sh <NEW8C>` -> auto-recovers PREV_COMMIT first!
+git -C "${FX8C}/app" checkout -f -q "${NEW8C}"
+echo "# REPO_API_DOCKERFILE_V2_NODE22" > "${FX8C}/config/api.Dockerfile"
+cp -p "${FX8C}/state/saved_state.copy" "${FX8C}/config/deploy-in-progress.state"
+cp -rp "${FX8C}/state/saved_stage.copy" "${FX8C}/config/.rollback-stage"
+
+if ! run_deploy_in_fixture "${FX8C}" "${NEW8C}"; then
+  echo "[TEST FAIL] Case 8c-2: startup auto-recovery before new deploy failed!" >&2
+  cat "${FX8C}/state/deploy.out" >&2 || true
+  exit 1
+fi
+assert_contains "${FX8C}/state/deploy.out" "trigger=startup-auto-recovery" "Case 8c-2: auto-recovered interrupted state on startup"
+assert_contains "${FX8C}/state/deploy.out" "PREV_COMMIT=${PREV8C:0:8} -> TARGET=${NEW8C:0:8}" "Case 8c-2: PREV_COMMIT preserved as V1 (never overwritten with half-deployed V2!)"
+assert_eq "${NEW8C}" "$(git -C "${FX8C}/app" rev-parse HEAD)" "Case 8c-2: subsequent deploy completed to V2"
+
+# 8c-3: Persisted state with `MIGRATION_IN_FLIGHT=true` blocks normal deploy fail-closed
+sed 's/^MIGRATION_IN_FLIGHT=false$/MIGRATION_IN_FLIGHT=true/' "${FX8C}/state/saved_state.copy" > "${FX8C}/config/deploy-in-progress.state"
+if run_deploy_in_fixture "${FX8C}" "${NEW8C}"; then
+  echo "[TEST FAIL] Case 8c-3: normal deploy must fail closed when persisted MIGRATION_IN_FLIGHT=true!" >&2
+  exit 1
+fi
+assert_contains "${FX8C}/state/deploy.out" "[PREFLIGHT: INTERRUPTED_DEPLOY_STATE]" "Case 8c-3: blocks on persisted MIGRATION_IN_FLIGHT=true"
+echo "  -> Case 8 PASSED"
+
+# ==============================================================================
+# CASE 9: Fail-Closed PostgreSQL Queries (Zero `|| true`)
+# ==============================================================================
+echo "=== [Case 9/14] psql errors in query_dirty_prisma_migrations & query_applied_prisma_migrations fail closed ==="
+create_case_fixture "case9_dirty_err"
+FX9A="${SUITES_TMP}/case9_dirty_err"
+PREV9A="$(cat "${FX9A}/state/prev_commit")"
+NEW9A="$(cat "${FX9A}/state/new_commit")"
+
+if run_deploy_in_fixture "${FX9A}" "${NEW9A}" SIMULATE_DIRTY_QUERY_PSQL_ERROR="1"; then
+  echo "[TEST FAIL] Case 9a: deploy-ec2.sh must fail closed when query_dirty_prisma_migrations psql fails!" >&2
+  exit 1
+fi
+assert_contains "${FX9A}/state/deploy.out" "[PREFLIGHT: DB_QUERY_FAILED]" "Case 9a: logs [PREFLIGHT: DB_QUERY_FAILED]"
+assert_eq "${PREV9A}" "$(git -C "${FX9A}/app" rev-parse HEAD)" "Case 9a: HEAD untouched"
+
+create_case_fixture "case9_applied_err"
+FX9B="${SUITES_TMP}/case9_applied_err"
+PREV9B="$(cat "${FX9B}/state/prev_commit")"
+NEW9B="$(cat "${FX9B}/state/new_commit")"
+
+if run_deploy_in_fixture "${FX9B}" "${NEW9B}" SIMULATE_APPLIED_QUERY_PSQL_ERROR="1"; then
+  echo "[TEST FAIL] Case 9b: deploy-ec2.sh must fail closed when query_applied_prisma_migrations psql fails!" >&2
+  exit 1
+fi
+assert_contains "${FX9B}/state/deploy.out" "[MIGRATION: DB_QUERY_FAILED]" "Case 9b: logs [MIGRATION: DB_QUERY_FAILED]"
+assert_eq "${PREV9B}" "$(git -C "${FX9B}/app" rev-parse HEAD)" "Case 9b: HEAD rolled back cleanly"
+assert_contains "${FX9B}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 9b: verified rollback completed before touching containers"
+echo "  -> Case 9 PASSED"
+
+# ==============================================================================
+# CASE 10: Fail-Closed Migration Gate (Args, Rename, Lexer, Optional COLUMN & EC2 Gate)
+# ==============================================================================
+echo "=== [Case 10/14] check-migration-safety.sh fail-closed args, git mv rename, SQL lexer/optional-COLUMN rules & EC2 runtime gate ==="
+FX10="${SUITES_TMP}/case10"
+mkdir -p "${FX10}"
+
+# 10a: Missing `--file`, invalid `--base`, and unclosed `/*` block comment all fail closed
+if bash "${MIGRATION_CHECK_SCRIPT}" --file "${FX10}/does_not_exist.sql" >/dev/null 2>&1; then
+  echo "[TEST FAIL] Case 10a: missing --file must exit non-zero!" >&2
+  exit 1
+fi
+if (cd "${REPO_ROOT}" && bash "${MIGRATION_CHECK_SCRIPT}" --base "refs/heads/nonexistent-ref-999999" --target HEAD >/dev/null 2>&1); then
+  echo "[TEST FAIL] Case 10a: unresolvable --base must exit non-zero!" >&2
+  exit 1
+fi
+printf 'ALTER TABLE "User" ADD COLUMN "bio" TEXT; /* unclosed comment\n' > "${FX10}/unclosed_comment.sql"
+if bash "${MIGRATION_CHECK_SCRIPT}" --file "${FX10}/unclosed_comment.sql" >/dev/null 2>&1; then
+  echo "[TEST FAIL] Case 10a: unclosed /* block comment must fail closed!" >&2
+  exit 1
+fi
+
+# 10b: Optional-`COLUMN` DDL + C-style block comments caught; string-literal keywords allowed
+printf 'ALTER TABLE "User" DROP /* c-style block\n comment */ legacy_col;\n' > "${FX10}/drop_no_column_kw.sql"
+printf 'ALTER TABLE "User" ADD /* cmt */ strict_col TEXT NOT NULL;\n' > "${FX10}/add_no_column_kw.sql"
+printf 'ALTER TABLE "User" ALTER /* cmt */ strict_col TYPE INTEGER;\n' > "${FX10}/alter_type_no_column_kw.sql"
+printf 'ALTER TABLE "User" RENAME /* cmt */ old_col TO new_col;\n' > "${FX10}/rename_no_column_kw.sql"
+printf 'ALTER TABLE "User" ADD COLUMN "note" TEXT DEFAULT '\''DROP TABLE "User"; /* not a comment */'\'';\n' > "${FX10}/safe_string_lit.sql"
+
+for bad_sql in drop_no_column_kw.sql add_no_column_kw.sql alter_type_no_column_kw.sql rename_no_column_kw.sql; do
+  if bash "${MIGRATION_CHECK_SCRIPT}" --file "${FX10}/${bad_sql}" >/dev/null 2>&1; then
+    echo "[TEST FAIL] Case 10b: ${bad_sql} must be rejected by SQL lexer!" >&2
+    exit 1
+  fi
+done
+bash "${MIGRATION_CHECK_SCRIPT}" --file "${FX10}/safe_string_lit.sql" >/dev/null
+
+# 10c: Historical migration rename (`git mv`) caught via `git diff -M`
+git init -q "${FX10}/rename-repo"
+(
+  cd "${FX10}/rename-repo"
+  git config core.autocrlf false
+  git config user.email "ci@smart-lms.app"
+  git config user.name "Smart LMS CI"
+  git checkout -q -b main
+  mkdir -p apps/api/prisma/migrations/20260101_init
+  echo 'CREATE TABLE "Course" ("id" TEXT PRIMARY KEY);' > apps/api/prisma/migrations/20260101_init/migration.sql
+  git add .
+  git commit -q -m "initial migration"
+  git checkout -q -b renamed-history
+  git mv apps/api/prisma/migrations/20260101_init apps/api/prisma/migrations/20260102_renamed_init
+  git commit -q -m "renamed applied migration folder"
+  if bash "${MIGRATION_CHECK_SCRIPT}" --base main --target HEAD >/dev/null 2>&1; then
+    echo "[TEST FAIL] Case 10c: git mv rename of applied historical migration must be blocked!" >&2
+    exit 1
+  fi
+)
+
+# 10d: EC2 runtime migration safety gate in `deploy-ec2.sh` blocks destructive migration across PREV_COMMIT..DEPLOY_COMMIT_SHA
+create_case_fixture "case10_ec2_gate"
+FX10D="${SUITES_TMP}/case10_ec2_gate"
+PREV10D="$(cat "${FX10D}/state/prev_commit")"
+(
+  cd "${FX10D}/seed-repo"
+  mkdir -p apps/api/prisma/migrations/20261218_bad_drop
+  echo 'ALTER TABLE "User" DROP /* comment */ email;' > apps/api/prisma/migrations/20261218_bad_drop/migration.sql
+  git add .
+  git commit -q -m "release v3 with unsafe destructive migration"
+  git rev-parse HEAD > "${FX10D}/state/unsafe_v3_commit"
+  git push -q origin main
+)
+UNSAFE_V3_10D="$(cat "${FX10D}/state/unsafe_v3_commit")"
+
+if run_deploy_in_fixture "${FX10D}" "${UNSAFE_V3_10D}"; then
+  echo "[TEST FAIL] Case 10d: deploy-ec2.sh must block unsafe migration on EC2 pre-flight!" >&2
+  exit 1
+fi
+assert_contains "${FX10D}/state/deploy.out" "[PREFLIGHT: UNSAFE_MIGRATION_BLOCKED]" "Case 10d: EC2 runtime gate blocked unsafe migration"
+assert_eq "${PREV10D}" "$(git -C "${FX10D}/app" rev-parse HEAD)" "Case 10d: HEAD untouched"
+assert_not_contains "${FX10D}/state/compose_calls.log" "pg_dump" "Case 10d: blocked BEFORE pg_dump or tag rotation"
+echo "  -> Case 10 PASSED"
+
+# ==============================================================================
+# CASE 11: Pre-Arm `pg_dump` Failure & Injected Rollback Verification Failure
+# ==============================================================================
+echo "=== [Case 11/14] Pre-arm pg_dump failure preserves :previous tags; failed rollback reports [CRITICAL: ROLLBACK_VERIFICATION_FAILED] ==="
+# 11a: Pre-arm `pg_dump` failure (Step 2) leaves `:previous` tags 100% untouched
+create_case_fixture "case11_prearm"
+FX11A="${SUITES_TMP}/case11_prearm"
+PREV11A="$(cat "${FX11A}/state/prev_commit")"
+NEW11A="$(cat "${FX11A}/state/new_commit")"
+
+if run_deploy_in_fixture "${FX11A}" "${NEW11A}" SIMULATE_PG_DUMP_FAIL_PRE="1"; then
+  echo "[TEST FAIL] Case 11a: deploy-ec2.sh must abort on pre-arm pg_dump failure!" >&2
+  exit 1
+fi
+assert_eq "${PREV11A}" "$(git -C "${FX11A}/app" rev-parse HEAD)" "Case 11a: HEAD untouched"
+assert_contains "${FX11A}/state/images.db" "smartlms-rollback/api:previous=sha256:0000111100001111000011110000111100001111000011110000111100001111" "Case 11a: pre-existing :previous api tag untouched on pg_dump failure"
+assert_contains "${FX11A}/state/images.db" "smartlms-rollback/web:previous=sha256:0000222200002222000022220000222200002222000022220000222200002222" "Case 11a: pre-existing :previous web tag untouched on pg_dump failure"
+assert_not_contains "${FX11A}/state/docker_calls.log" "sudo-n-docker tag" "Case 11a: zero docker tag mutations before backup succeeds"
+
+# 11b: Injected rollback container image-ID mismatch & rollback HTTP 503 failure
+create_case_fixture "case11_rbfail"
+FX11B="${SUITES_TMP}/case11_rbfail"
+NEW11B="$(cat "${FX11B}/state/new_commit")"
+
+if run_deploy_in_fixture "${FX11B}" "${NEW11B}" FAIL_NEW_API_HEALTH="1" FAIL_ROLLBACK_API_HEALTH="1" SIMULATE_BROKEN_ROLLBACK_IMAGE_ID="1"; then
+  echo "[TEST FAIL] Case 11b: deploy-ec2.sh must exit non-zero when rollback fails!" >&2
+  exit 1
+fi
+assert_contains "${FX11B}/state/deploy.out" "[CRITICAL: ROLLBACK_VERIFICATION_FAILED]" "Case 11b: logs [CRITICAL: ROLLBACK_VERIFICATION_FAILED]"
+assert_not_contains "${FX11B}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 11b: NEVER logs [ROLLBACK_VERIFIED_OK] when rollback fails"
+[[ -f "${FX11B}/config/deploy-in-progress.state" ]] || { echo "[TEST FAIL] Case 11b: deploy-in-progress.state must be retained on ROLLBACK_INCOMPLETE!" >&2; exit 1; }
+assert_contains "${FX11B}/config/deploy-in-progress.state" "STATE_STATUS=ROLLBACK_INCOMPLETE" "Case 11b: state file marked ROLLBACK_INCOMPLETE"
+echo "  -> Case 11 PASSED"
+
+# ==============================================================================
+# CASE 12: Atomic `.tmp` Backup Mid-Stream Failure & Exact Application DB Verification
+# ==============================================================================
+echo "=== [Case 12/14] Mid-stream pg_dump failure leaves zero partial backups; wrong DB fails closed; restore-db-backup.sh verified ==="
+# 12a: Mid-stream `pg_dump` failure leaves ZERO new `pre-deploy-*.sql.gz` and ZERO `.tmp.*`, keeping older backup intact
+create_case_fixture "case12_midstream"
+FX12A="${SUITES_TMP}/case12_midstream"
+NEW12A="$(cat "${FX12A}/state/new_commit")"
+EXISTING_BK_12A="${FX12A}/backups/pre-deploy-20260101T000001Z-keepme01.sql.gz"
+printf -- '-- Smart LMS\n_prisma_migrations\nAuditLog\n-- PostgreSQL database dump complete\n' | gzip -9 > "${EXISTING_BK_12A}"
+
+if run_deploy_in_fixture "${FX12A}" "${NEW12A}" SIMULATE_PG_DUMP_FAIL_MIDSTREAM="1"; then
+  echo "[TEST FAIL] Case 12a: deploy-ec2.sh must abort on mid-stream pg_dump failure!" >&2
+  exit 1
+fi
+FINAL_BKS_12A=("${FX12A}/backups"/pre-deploy-*.sql.gz)
+assert_eq "1" "${#FINAL_BKS_12A[@]}" "Case 12a: zero new pre-deploy-*.sql.gz created on mid-stream pg_dump failure"
+assert_eq "${EXISTING_BK_12A}" "${FINAL_BKS_12A[0]}" "Case 12a: older valid backup preserved intact"
+shopt -s nullglob
+LEFTOVER_TMPS_12A=("${FX12A}/backups"/.pre-deploy-*.tmp.*)
+shopt -u nullglob
+assert_eq "0" "${#LEFTOVER_TMPS_12A[@]}" "Case 12a: temporary .pre-deploy-*.tmp.* file cleaned up"
+
+# 12b: Wrong DB (`gitea_db`) & missing Smart LMS fingerprint tables (`smart_lms:2`) rejected in BOTH deploy-ec2.sh & restore-db-backup.sh
+create_case_fixture "case12_wrongdb"
+FX12B="${SUITES_TMP}/case12_wrongdb"
+NEW12B="$(cat "${FX12B}/state/new_commit")"
+PORT12B="$(cat "${FX12B}/state/http_port")"
+
+VALID_RESTORE_ARCHIVE="${FX12B}/backups/pre-deploy-20261218T000000Z-valid001.sql.gz"
+{
+  printf -- '-- Smart LMS Valid Dump\n'
+  printf -- 'CREATE TABLE public."_prisma_migrations" (id text);\n'
+  printf -- 'CREATE TABLE public."AuditLog" (id text);\n'
+  printf -- '-- PostgreSQL database dump complete\n'
+} | gzip -9 > "${VALID_RESTORE_ARCHIVE}"
+
+sed -i 's|/smart_lms?|/gitea_db?|; s|POSTGRES_DB=smart_lms|POSTGRES_DB=gitea_db|' "${FX12B}/config/production.env"
+if run_deploy_in_fixture "${FX12B}" "${NEW12B}"; then
+  echo "[TEST FAIL] Case 12b: deploy-ec2.sh must reject gitea_db!" >&2
+  exit 1
+fi
+assert_contains "${FX12B}/state/deploy.out" "[PREFLIGHT: INVALID_APP_DATABASE]" "Case 12b: deploy-ec2.sh rejected gitea_db"
+
+if env PATH="${FX12B}/poison-bin:${PATH}" SMARTLMS_TEST_MODE="1" SMARTLMS_DOCKER_CMD="${FX12B}/bin/mock-sudo-docker.sh" \
+  PROD_ENV_FILE="${FX12B}/config/production.env" COMPOSE_WRAPPER="${FX12B}/config/compose.sh" BACKUP_DIR="${FX12B}/backups" \
+  DEPLOY_LOCK_FILE="${FX12B}/deploy.lock" API_HEALTH_URL="http://127.0.0.1:${PORT12B}/api/v1/health" \
+  bash "${RESTORE_SCRIPT}" --confirm-restore "${VALID_RESTORE_ARCHIVE}" > "${FX12B}/state/restore_gitea.out" 2>&1; then
+  echo "[TEST FAIL] Case 12b: restore-db-backup.sh must reject gitea_db!" >&2
+  exit 1
+fi
+
+# Restore `smart_lms` in production.env, test missing tables (`smart_lms:2`), then test valid restore (`smart_lms:4`)
+sed -i 's|/gitea_db?|/smart_lms?|; s|POSTGRES_DB=gitea_db|POSTGRES_DB=smart_lms|' "${FX12B}/config/production.env"
+echo "smart_lms:2" > "${FX12B}/state/db_fingerprint"
+if run_deploy_in_fixture "${FX12B}" "${NEW12B}"; then
+  echo "[TEST FAIL] Case 12b: deploy-ec2.sh must reject database missing 4 Smart LMS fingerprint tables!" >&2
+  exit 1
+fi
+assert_contains "${FX12B}/state/deploy.out" "4-table Smart LMS schema verification" "Case 12b: rejected smart_lms:2 missing core tables"
+
+echo "smart_lms:4" > "${FX12B}/state/db_fingerprint"
+if ! env PATH="${FX12B}/poison-bin:${PATH}" SMARTLMS_TEST_MODE="1" SMARTLMS_DOCKER_CMD="${FX12B}/bin/mock-sudo-docker.sh" \
+  PROD_ENV_FILE="${FX12B}/config/production.env" COMPOSE_WRAPPER="${FX12B}/config/compose.sh" BACKUP_DIR="${FX12B}/backups" \
+  DEPLOY_LOCK_FILE="${FX12B}/deploy.lock" HEALTH_TIMEOUT_SEC="3" HEALTH_POLL_INTERVAL_SEC="1" \
+  API_HEALTH_URL="http://127.0.0.1:${PORT12B}/api/v1/health" \
+  bash "${RESTORE_SCRIPT}" --confirm-restore "${VALID_RESTORE_ARCHIVE}" > "${FX12B}/state/restore_ok.out" 2>&1; then
+  echo "[TEST FAIL] Case 12b: restore-db-backup.sh failed on valid archive & verified smart_lms:4 DB!" >&2
+  cat "${FX12B}/state/restore_ok.out" >&2 || true
+  exit 1
+fi
+assert_contains "${FX12B}/state/restore_ok.out" "Controlled restore succeeded" "Case 12b: valid restore-db-backup.sh succeeded"
+echo "  -> Case 12 PASSED"
+
+# ==============================================================================
+# CASE 13: Dirty Working Tree Gate & Backward Commit Downgrade Gate (`V2 -> V1`)
+# ==============================================================================
+echo "=== [Case 13/14] Dirty tracked working tree & backward commit downgrade (V2 -> V1) blocked in both SSM doc and deploy-ec2.sh ==="
+create_case_fixture "case13"
+FX13="${SUITES_TMP}/case13"
+PREV13="$(cat "${FX13}/state/prev_commit")"
+NEW13="$(cat "${FX13}/state/new_commit")"
+SSM_SCRIPT_13="${FX13}/extracted-ssm.sh"
+extract_ssm_ubuntu_script "${SSM_SCRIPT_13}"
+
+# 13a: Dirty tracked working tree blocked in BOTH `ssm-deploy-document.json` and `deploy-ec2.sh`
+echo "# dirty tracked edit" >> "${FX13}/app/docker/api.Dockerfile"
+if env SMARTLMS_SSM_APP_DIR="${FX13}/app" COMMIT_SHA="${NEW13}" IMAGE_STRATEGY="build" API_IMAGE_DIGEST="" WEB_IMAGE_DIGEST="" \
+  bash "${SSM_SCRIPT_13}" > "${FX13}/state/ssm_dirty.out" 2>&1; then
+  echo "[TEST FAIL] Case 13a: SSM pre-extraction gate must reject dirty tracked working tree!" >&2
+  exit 1
+fi
+assert_contains "${FX13}/state/ssm_dirty.out" "[SSM-FATAL] Dirty tracked working tree" "Case 13a: SSM rejected dirty tree"
+
+if run_deploy_in_fixture "${FX13}" "${NEW13}"; then
+  echo "[TEST FAIL] Case 13a: deploy-ec2.sh must reject dirty tracked working tree!" >&2
+  exit 1
+fi
+assert_contains "${FX13}/state/deploy.out" "[PREFLIGHT: DIRTY_WORKING_TREE]" "Case 13a: deploy-ec2.sh rejected dirty tree"
+
+git -C "${FX13}/app" checkout -f -q "${NEW13}"
+
+# 13b: Backward commit downgrade (`V2 -> V1`, where running HEAD is V2 and target is older main commit V1)
+if env SMARTLMS_SSM_APP_DIR="${FX13}/app" COMMIT_SHA="${PREV13}" IMAGE_STRATEGY="build" API_IMAGE_DIGEST="" WEB_IMAGE_DIGEST="" \
+  bash "${SSM_SCRIPT_13}" > "${FX13}/state/ssm_downgrade.out" 2>&1; then
+  echo "[TEST FAIL] Case 13b: SSM pre-extraction gate must block backward downgrade V2 -> V1!" >&2
+  exit 1
+fi
+assert_contains "${FX13}/state/ssm_downgrade.out" "[SSM-FATAL] Backward/diverged deploy blocked" "Case 13b: SSM blocked backward deploy V2 -> V1"
+
+if run_deploy_in_fixture "${FX13}" "${PREV13}"; then
+  echo "[TEST FAIL] Case 13b: deploy-ec2.sh must block backward downgrade V2 -> V1 by default!" >&2
+  exit 1
+fi
+assert_contains "${FX13}/state/deploy.out" "[PREFLIGHT: BACKWARD_DEPLOY_BLOCKED]" "Case 13b: deploy-ec2.sh blocked backward deploy V2 -> V1"
+assert_eq "${NEW13}" "$(git -C "${FX13}/app" rev-parse HEAD)" "Case 13b: HEAD stayed on V2"
+echo "  -> Case 13 PASSED"
+
+# ==============================================================================
+# CASE 14: Programmatic Timeout Hierarchy & Non-Concurrent SSM Dispatch Audit
+# ==============================================================================
+echo "=== [Case 14/16] Programmatic audit of ssm-deploy-document.json & ci-cd.yml timeout hierarchy (180 + 2400 + 240 <= 2880; 2880 + 300 <= 3480) & active-command guard ==="
+node - "$(to_node_path "${SSM_DOC_JSON}")" "$(to_node_path "${WORKFLOW_YML}")" <<'EOF'
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+
+const ssmDoc = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const wf = fs.readFileSync(process.argv[3], 'utf8');
+
+const ssmExecTimeoutSec = Number(ssmDoc.mainSteps[0].inputs.timeoutSeconds);
+assert.equal(ssmExecTimeoutSec, 2400, 'SSM Document execution timeoutSeconds must be 2400s (40 min)');
+
+const cdSectionIdx = wf.indexOf('deploy-aws-ssm:');
+assert.ok(cdSectionIdx > 0, 'deploy-aws-ssm job not found in ci-cd.yml');
+const cdJob = wf.slice(cdSectionIdx);
+
+const jobTimeoutMatch = cdJob.match(/timeout-minutes:\s*(\d+)/);
+assert.ok(jobTimeoutMatch, 'deploy-aws-ssm timeout-minutes not found');
+const ghaJobTimeoutSec = Number(jobTimeoutMatch[1]) * 60;
+assert.equal(ghaJobTimeoutSec, 3480, 'deploy-aws-ssm job timeout must be 58 minutes (3480s)');
+
+const sendTimeoutMatch = cdJob.match(/--timeout-seconds\s+(\d+)/);
+assert.ok(sendTimeoutMatch, 'aws ssm send-command --timeout-seconds not found');
+const deliveryTimeoutSec = Number(sendTimeoutMatch[1]);
+assert.equal(deliveryTimeoutSec, 180, 'SSM send-command delivery timeout must be 180s');
+
+const pollTimeoutMatch = cdJob.match(/POLL_TIMEOUT_SEC=(\d+)/);
+assert.ok(pollTimeoutMatch, 'Wall-clock POLL_TIMEOUT_SEC not found in ci-cd.yml');
+const ciPollTimeoutSec = Number(pollTimeoutMatch[1]);
+assert.equal(ciPollTimeoutSec, 2880, 'Wall-clock POLL_TIMEOUT_SEC must be 2880s (48 min)');
+
+assert.ok(
+  cdJob.includes('SECONDS - POLL_START_SEC'),
+  'Polling loop must be wall-clock SECONDS-bounded',
+);
+assert.ok(
+  cdJob.includes('--cli-connect-timeout') && cdJob.includes('--cli-read-timeout'),
+  'get-command-invocation must bound CLI connect and read timeouts',
+);
+
+assert.ok(
+  deliveryTimeoutSec + ssmExecTimeoutSec + 240 <= ciPollTimeoutSec,
+  `Expected delivery(${deliveryTimeoutSec}) + exec(${ssmExecTimeoutSec}) + 240 <= poll(${ciPollTimeoutSec})`,
+);
+assert.ok(
+  ciPollTimeoutSec + 300 <= ghaJobTimeoutSec,
+  `Expected poll(${ciPollTimeoutSec}) + 300 <= job(${ghaJobTimeoutSec})`,
+);
+
+assert.ok(
+  cdJob.includes('AWS_MAX_ATTEMPTS=1 aws ssm send-command'),
+  'aws ssm send-command must enforce AWS_MAX_ATTEMPTS=1 to prevent retry double-dispatch',
+);
+
+const listIdx = cdJob.indexOf('aws ssm list-commands');
+const sendIdx = cdJob.indexOf('aws ssm send-command');
+assert.ok(listIdx > 0 && listIdx < sendIdx, 'aws ssm list-commands active-command guard must run BEFORE aws ssm send-command');
+for (const status of ['Pending', 'InProgress', 'Delayed', 'Cancelling']) {
+  assert.ok(cdJob.includes(status), `Active-command guard must check SSM status '${status}'`);
+}
+EOF
+echo "  -> Case 14 PASSED"
+
+# ==============================================================================
+# CASE 15: Partial Rollback Tag Mutation Recovery & Post-Condition Check
+# ==============================================================================
+echo "=== [Case 15/16] Partial rollback tag rotation failure (web:previous fails after api:previous mutated) -> full tag recovery & ROLLBACK_INCOMPLETE check ==="
+# 15a: Tagging `web:previous` fails AFTER `api:previous` already rotated -> rollback restores `api:previous` & removes `:n-2`
+create_case_fixture "case15_partial_tag"
+FX15A="${SUITES_TMP}/case15_partial_tag"
+PREV15A="$(cat "${FX15A}/state/prev_commit")"
+NEW15A="$(cat "${FX15A}/state/new_commit")"
+
+if run_deploy_in_fixture "${FX15A}" "${NEW15A}" FAIL_TAG_WEB_PREVIOUS="1"; then
+  echo "[TEST FAIL] Case 15a: expected deploy-ec2.sh to abort when rotating web:previous fails!" >&2
+  exit 1
+fi
+assert_eq "${PREV15A}" "$(git -C "${FX15A}/app" rev-parse HEAD)" "Case 15a: HEAD remains at PREV_COMMIT"
+assert_contains "${FX15A}/state/images.db" "smartlms-rollback/api:previous=sha256:0000111100001111000011110000111100001111000011110000111100001111" "Case 15a: api:previous restored back to PREEXISTING_RB_API_ID after partial rotation failure"
+assert_contains "${FX15A}/state/images.db" "smartlms-rollback/web:previous=sha256:0000222200002222000022220000222200002222000022220000222200002222" "Case 15a: web:previous preserved at PREEXISTING_RB_WEB_ID"
+assert_not_contains "${FX15A}/state/images.db" "smartlms-rollback/api:n-2=" "Case 15a: temporary api:n-2 removed during rollback"
+assert_not_contains "${FX15A}/state/images.db" "smartlms-rollback/web:n-2=" "Case 15a: temporary web:n-2 removed during rollback"
+assert_contains "${FX15A}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 15a: verified rollback logged [ROLLBACK_VERIFIED_OK]"
+[[ ! -f "${FX15A}/config/deploy-in-progress.state" ]] || { echo "[TEST FAIL] Case 15a: deploy-in-progress.state must be removed after verified tag recovery!" >&2; exit 1; }
+
+# 15b: Tagging `web:previous` fails AND restoring `api:previous` during rollback ALSO fails -> ROLLBACK_INCOMPLETE retained!
+create_case_fixture "case15_tag_rbfail"
+FX15B="${SUITES_TMP}/case15_tag_rbfail"
+NEW15B="$(cat "${FX15B}/state/new_commit")"
+
+if run_deploy_in_fixture "${FX15B}" "${NEW15B}" FAIL_TAG_WEB_PREVIOUS="1" FAIL_RESTORE_API_PREVIOUS="1"; then
+  echo "[TEST FAIL] Case 15b: expected deploy-ec2.sh to exit non-zero!" >&2
+  exit 1
+fi
+assert_contains "${FX15B}/state/deploy.out" "[CRITICAL: ROLLBACK_VERIFICATION_FAILED]" "Case 15b: logs [CRITICAL: ROLLBACK_VERIFICATION_FAILED]"
+assert_not_contains "${FX15B}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 15b: NEVER logs [ROLLBACK_VERIFIED_OK] when tag restoration fails"
+[[ -f "${FX15B}/config/deploy-in-progress.state" ]] || { echo "[TEST FAIL] Case 15b: deploy-in-progress.state must be retained on ROLLBACK_INCOMPLETE!" >&2; exit 1; }
+assert_contains "${FX15B}/config/deploy-in-progress.state" "STATE_STATUS=ROLLBACK_INCOMPLETE" "Case 15b: state file marked ROLLBACK_INCOMPLETE"
+assert_contains "${FX15B}/config/deploy-in-progress.state" "ROLLBACK_TAGS_MUTATION_STARTED=true" "Case 15b: state file persisted ROLLBACK_TAGS_MUTATION_STARTED=true"
+echo "  -> Case 15 PASSED"
+
+# ==============================================================================
+# CASE 16: `DROP SCHEMA`, PL/pgSQL `DO` / `EXECUTE` Dynamic DDL & Spoof-Proof Approval Marker
+# ==============================================================================
+echo "=== [Case 16/16] DROP SCHEMA, PL/pgSQL DO / EXECUTE dynamic DDL & spoof-proof top-level -- expand-contract-approved lexer checks ==="
+FX16="${SUITES_TMP}/case16"
+mkdir -p "${FX16}"
+
+printf 'DROP SCHEMA public CASCADE;\n' > "${FX16}/drop_schema.sql"
+printf 'DROP SCHEMA IF EXISTS public;\n' > "${FX16}/drop_schema_if_exists.sql"
+printf 'ALTER SCHEMA public RENAME TO legacy_public;\n' > "${FX16}/rename_schema.sql"
+printf 'DO $$ BEGIN EXECUTE '\''DROP TABLE "User"'\''; END $$;\n' > "${FX16}/do_exec_dollar.sql"
+printf 'DO $body$ BEGIN EXECUTE format('\''DROP TABLE %%I'\'', '\''users'\''); END $body$;\n' > "${FX16}/do_exec_tagged.sql"
+printf 'DO '\''BEGIN EXECUTE '\'''\''TRUNCATE users'\'''\''; END'\'';\n' > "${FX16}/do_exec_single_quote.sql"
+printf 'DO $$ BEGIN DROP TABLE users; END $$;\n' > "${FX16}/do_direct_drop_table.sql"
+printf 'DO $$ BEGIN DROP SCHEMA public CASCADE; END $$;\n' > "${FX16}/do_direct_drop_schema.sql"
+
+for unsafe_f in \
+  drop_schema.sql \
+  drop_schema_if_exists.sql \
+  rename_schema.sql \
+  do_exec_dollar.sql \
+  do_exec_tagged.sql \
+  do_exec_single_quote.sql \
+  do_direct_drop_table.sql \
+  do_direct_drop_schema.sql; do
+  if bash "${MIGRATION_CHECK_SCRIPT}" --file "${FX16}/${unsafe_f}" >/dev/null 2>&1; then
+    echo "[TEST FAIL] Case 16a: ${unsafe_f} MUST be rejected by check-migration-safety.sh!" >&2
+    exit 1
+  fi
+done
+
+# Spoofed `-- expand-contract-approved` inside string literal, block comment, or dollar-quoted body MUST ALL FAIL!
+printf 'SELECT '\''-- expand-contract-approved'\'';\nALTER TABLE "User" DROP COLUMN "email";\n' > "${FX16}/spoof_in_string.sql"
+printf '/* -- expand-contract-approved */\nALTER TABLE "User" DROP COLUMN "email";\n' > "${FX16}/spoof_in_block_cmt.sql"
+printf 'DO $$ BEGIN /* -- expand-contract-approved\n -- expand-contract-approved */ NULL; END $$;\nALTER TABLE "User" DROP COLUMN "email";\n' > "${FX16}/spoof_in_dollar.sql"
+printf -- '-- expand-contract-approved\nALTER TABLE "User" DROP COLUMN "email"; /* unclosed block comment\n' > "${FX16}/approved_but_malformed.sql"
+
+for spoof_f in spoof_in_string.sql spoof_in_block_cmt.sql spoof_in_dollar.sql approved_but_malformed.sql; do
+  if bash "${MIGRATION_CHECK_SCRIPT}" --file "${FX16}/${spoof_f}" >/dev/null 2>&1; then
+    echo "[TEST FAIL] Case 16b: ${spoof_f} MUST fail closed (spoofed or malformed approval)!" >&2
+    exit 1
+  fi
+done
+
+# Genuine top-level `-- expand-contract-approved` comment & additive PL/pgSQL DO block without EXECUTE must PASS
+printf -- '-- expand-contract-approved: verified phase-2 column cleanup\nALTER TABLE "User" DROP COLUMN "legacyCol";\n' > "${FX16}/true_top_approved.sql"
+printf 'DO $$ BEGIN ALTER TABLE "User" ADD COLUMN "bio" TEXT; EXCEPTION WHEN duplicate_column THEN NULL; END $$;\n' > "${FX16}/safe_additive_do.sql"
+
+bash "${MIGRATION_CHECK_SCRIPT}" --file "${FX16}/true_top_approved.sql" >/dev/null
+bash "${MIGRATION_CHECK_SCRIPT}" --file "${FX16}/safe_additive_do.sql" >/dev/null
+echo "  -> Case 16 PASSED"
+
+echo ""
+echo "ALL 16 DEPLOY, ROLLBACK, MIGRATION-SAFETY, DB-IDENTITY & SSM TIMEOUT TEST CASES PASSED!"

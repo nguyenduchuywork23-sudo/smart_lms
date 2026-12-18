@@ -1,0 +1,95 @@
+{
+  "schemaVersion": "2.2",
+  "description": "Smart LMS (ap-southeast-2) hardened production deployment entrypoint. Replaces arbitrary root AWS-RunShellScript by accepting strictly regex-validated release parameters, running exclusively as non-root user ubuntu via runuser, enforcing clean working tree + origin/main ancestry + forward-only anti-downgrade BEFORE extracting deploy-ec2.sh, and allowing 2400s for sequential t3.small builds and verified rollback.",
+  "parameters": {
+    "CommitSha": {
+      "type": "String",
+      "description": "Exact 40-character lowercase hex Git commit SHA verified on origin/main.",
+      "allowedPattern": "^[0-9a-f]{40}$"
+    },
+    "ImageStrategy": {
+      "type": "String",
+      "description": "Container image acquisition mode on EC2: 'build' (default sequential compose.sh build) or 'ghcr' (pull digest/label-verified GHCR images with automatic build fallback).",
+      "default": "build",
+      "allowedValues": [
+        "build",
+        "ghcr"
+      ]
+    },
+    "ApiImageDigest": {
+      "type": "String",
+      "description": "Optional immutable OCI sha256 digest for ghcr.io/nguyenduchuywork23-sudo/smart_lms/api when ImageStrategy=ghcr.",
+      "default": "",
+      "allowedPattern": "^(|sha256:[0-9a-f]{64})$"
+    },
+    "WebImageDigest": {
+      "type": "String",
+      "description": "Optional immutable OCI sha256 digest for ghcr.io/nguyenduchuywork23-sudo/smart_lms/web when ImageStrategy=ghcr.",
+      "default": "",
+      "allowedPattern": "^(|sha256:[0-9a-f]{64})$"
+    }
+  },
+  "mainSteps": [
+    {
+      "action": "aws:runShellScript",
+      "name": "RunSmartLmsProductionDeployAsUbuntu",
+      "inputs": {
+        "timeoutSeconds": "2400",
+        "runCommand": [
+          "#!/usr/bin/env bash",
+          "set -Eeuo pipefail",
+          "set +x",
+          "COMMIT_SHA='{{CommitSha}}'",
+          "IMAGE_STRATEGY='{{ImageStrategy}}'",
+          "API_IMAGE_DIGEST='{{ApiImageDigest}}'",
+          "WEB_IMAGE_DIGEST='{{WebImageDigest}}'",
+          "if [[ ! \"${COMMIT_SHA}\" =~ ^[0-9a-f]{40}$ ]]; then echo 'ERROR: Invalid CommitSha parameter' >&2; exit 1; fi",
+          "if [[ \"${IMAGE_STRATEGY}\" != 'build' && \"${IMAGE_STRATEGY}\" != 'ghcr' ]]; then echo 'ERROR: Invalid ImageStrategy parameter' >&2; exit 1; fi",
+          "if [[ -n \"${API_IMAGE_DIGEST}\" && ! \"${API_IMAGE_DIGEST}\" =~ ^sha256:[0-9a-f]{64}$ ]]; then echo 'ERROR: Invalid ApiImageDigest parameter' >&2; exit 1; fi",
+          "if [[ -n \"${WEB_IMAGE_DIGEST}\" && ! \"${WEB_IMAGE_DIGEST}\" =~ ^sha256:[0-9a-f]{64}$ ]]; then echo 'ERROR: Invalid WebImageDigest parameter' >&2; exit 1; fi",
+          "exec runuser -u ubuntu -- env COMMIT_SHA=\"${COMMIT_SHA}\" IMAGE_STRATEGY=\"${IMAGE_STRATEGY}\" API_IMAGE_DIGEST=\"${API_IMAGE_DIGEST}\" WEB_IMAGE_DIGEST=\"${WEB_IMAGE_DIGEST}\" DEPLOY_ENABLE_WORKER='false' bash -c '",
+          "  set -Eeuo pipefail",
+          "  set +x",
+          "  umask 077",
+          "  cd \"${SMARTLMS_SSM_APP_DIR:-/home/ubuntu/smart_lms}\"",
+          "  for git_op_marker in MERGE_HEAD rebase-merge rebase-apply CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG; do",
+          "    marker_path=\"$(git rev-parse --git-path \"${git_op_marker}\" 2>/dev/null || echo \".git/${git_op_marker}\")\"",
+          "    if [[ -e \"${marker_path}\" ]]; then",
+          "      echo \"ERROR: [SSM-FATAL] Unfinished Git operation (${git_op_marker}) detected in working tree. Refusing deployment.\" >&2",
+          "      exit 1",
+          "    fi",
+          "  done",
+          "  if [[ -n \"$(git status --porcelain --untracked-files=no)\" ]]; then",
+          "    echo \"ERROR: [SSM-FATAL] Dirty tracked working tree detected in $(pwd). Refusing deployment.\" >&2",
+          "    exit 1",
+          "  fi",
+          "  INITIAL_HEAD=\"$(git rev-parse HEAD)\"",
+          "  git fetch --no-tags origin \"+refs/heads/main:refs/remotes/origin/main\" --prune",
+          "  if [[ \"$(git rev-parse HEAD)\" != \"${INITIAL_HEAD}\" ]]; then",
+          "    echo \"ERROR: [SSM-FATAL] Working-tree HEAD mutated unexpectedly during git fetch.\" >&2",
+          "    exit 1",
+          "  fi",
+          "  if ! git cat-file -e \"${COMMIT_SHA}^{commit}\" 2>/dev/null; then",
+          "    echo \"ERROR: [SSM-FATAL] CommitSha ${COMMIT_SHA} was not found in repository objects after fetching origin/main.\" >&2",
+          "    exit 1",
+          "  fi",
+          "  if ! git merge-base --is-ancestor \"${COMMIT_SHA}\" refs/remotes/origin/main; then",
+          "    ORIGIN_MAIN_HEAD=\"$(git rev-parse refs/remotes/origin/main 2>/dev/null || echo unknown)\"",
+          "    echo \"ERROR: [SSM-FATAL] CommitSha ${COMMIT_SHA} does NOT belong to origin/main (origin/main=${ORIGIN_MAIN_HEAD}). Refusing to extract or execute deploy-ec2.sh.\" >&2",
+          "    exit 1",
+          "  fi",
+          "  if ! git merge-base --is-ancestor \"${INITIAL_HEAD}\" \"${COMMIT_SHA}\"; then",
+          "    echo \"ERROR: [SSM-FATAL] Backward/diverged deploy blocked: running HEAD (${INITIAL_HEAD}) is NOT an ancestor of target CommitSha (${COMMIT_SHA}).\" >&2",
+          "    exit 1",
+          "  fi",
+          "  RUNNER=\"$(mktemp /tmp/smartlms-deploy-XXXXXXXX.sh)\"",
+          "  chmod 700 \"${RUNNER}\"",
+          "  trap \"rm -f \\\"${RUNNER}\\\"\" EXIT",
+          "  git show \"${COMMIT_SHA}:docker/aws/deploy-ec2.sh\" > \"${RUNNER}\"",
+          "  bash \"${RUNNER}\" \"${COMMIT_SHA}\"",
+          "'"
+        ]
+      }
+    }
+  ]
+}

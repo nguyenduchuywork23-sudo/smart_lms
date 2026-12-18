@@ -1,0 +1,538 @@
+name: Smart LMS — CI Quality, Node 22 Docker Build & AWS SSM CD
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+      - huydev
+      - 'fix/**'
+  pull_request:
+    branches:
+      - main
+      - dev
+  workflow_dispatch:
+    inputs:
+      image_strategy:
+        description: 'EC2 image strategy on main (build = default sequential compose.sh build, ghcr = pull digest/label-verified GHCR images with automatic build fallback)'
+        required: false
+        default: 'build'
+        type: choice
+        options:
+          - build
+          - ghcr
+
+concurrency:
+  group: smart-lms-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  ci-quality-and-tests:
+    name: CI — Node 22, Lint, Strict TS, Deploy/Migration Gates, Jest & Supertest E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Free host ports 5432 & 6379 if runner services are active
+        run: |
+          sudo systemctl stop postgresql || true
+          sudo systemctl stop redis-server || true
+
+      - name: Prepare .env from .env.example and export to workflow environment
+        run: |
+          cp .env.example .env
+          grep -v '^\s*#' .env | grep -v '^\s*$' >> "$GITHUB_ENV"
+
+      - name: Setup Node.js 22 with npm cache
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Verify GitHub OIDC immutable subject claim prefix (non-secret public claims only)
+        if: github.event_name == 'push'
+        run: |
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "ACTIONS_ID_TOKEN_REQUEST_URL is empty in this context; skipping runtime OIDC probe."
+            exit 0
+          fi
+          node - <<'EOF'
+          const assert = require('node:assert/strict');
+          (async () => {
+            const reqUrl = process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+            const reqTok = process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+            const sep = reqUrl.includes('?') ? '&' : '?';
+            const resp = await fetch(`${reqUrl}${sep}audience=sts.amazonaws.com`, {
+              headers: { Authorization: `bearer ${reqTok}` },
+            });
+            assert.equal(resp.ok, true, `OIDC token request failed with HTTP ${resp.status}`);
+            const body = await resp.json();
+            const parts = String(body.value || '').split('.');
+            assert.equal(parts.length, 3, 'Expected 3-segment JWT from GitHub OIDC endpoint');
+            const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+            const expectedPrefix = 'repo:nguyenduchuywork23-sudo@229356225/smart_lms@1480371743:';
+            assert.equal(claims.iss, 'https://token.actions.githubusercontent.com');
+            assert.equal(claims.aud, 'sts.amazonaws.com');
+            assert.equal(
+              String(claims.sub || '').startsWith(expectedPrefix),
+              true,
+              `OIDC sub claim '${claims.sub}' did not match immutable prefix '${expectedPrefix}'`,
+            );
+            console.log(JSON.stringify({
+              oidc_immutable_subject_verified: true,
+              iss: claims.iss,
+              aud: claims.aud,
+              sub: claims.sub,
+              repository_id: claims.repository_id,
+              repository_owner_id: claims.repository_owner_id,
+              verified_sub_prefix: expectedPrefix,
+              production_environment_sub: `${expectedPrefix}environment:production`,
+            }, null, 2));
+          })().catch((err) => {
+            console.error(err instanceof Error ? err.message : String(err));
+            process.exit(1);
+          });
+          EOF
+
+      - name: Validate bash syntax, LF line endings, SSM Document, Migration Gate & 16-Case Rollback Suite
+        run: |
+          for script in \
+            docker/gitea/bootstrap-gitea.sh \
+            docker/aws/deploy-ec2.sh \
+            docker/aws/restore-db-backup.sh \
+            docker/aws/check-migration-safety.sh \
+            docker/aws/tests/test-deploy-rollback.sh; do
+            if [ -f "$script" ]; then
+              if LC_ALL=C grep -q $'\r' "$script"; then
+                echo "::error::CR (CRLF) byte detected in $script — strict LF required."
+                exit 1
+              fi
+              echo "Checking bash syntax: $script"
+              bash -n "$script"
+            fi
+          done
+
+          if [[ -d docker/aws || "${GITHUB_BASE_REF:-}" == "main" || "${GITHUB_REF:-}" == "refs/heads/main" ]]; then
+            bash docker/aws/check-migration-safety.sh --base origin/main --target HEAD
+            bash docker/aws/tests/test-deploy-rollback.sh
+          fi
+
+      - name: Start backing Docker services (PostgreSQL, Redis, MinIO, Gitea & Init jobs)
+        run: |
+          docker compose up -d postgres redis minio minio-init gitea gitea-init
+
+          echo "Waiting for postgres, redis, minio, and gitea healthchecks..."
+          for svc in smart_lms_postgres smart_lms_redis smart_lms_minio smart_lms_gitea; do
+            for i in $(seq 1 60); do
+              status=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$svc" 2>/dev/null || echo "starting")
+              if [ "$status" = "healthy" ]; then
+                echo "Service $svc is healthy."
+                break
+              fi
+              if [ "$i" -eq 60 ]; then
+                echo "::error::Service $svc failed to become healthy (last status: $status)"
+                docker logs "$svc" || true
+                exit 1
+              fi
+              sleep 2
+            done
+          done
+
+          echo "Waiting for one-shot init containers (minio-init & gitea-init) to complete..."
+          for init_svc in smart_lms_minio_init smart_lms_gitea_init; do
+            for i in $(seq 1 60); do
+              running=$(docker inspect -f '{{.State.Running}}' "$init_svc" 2>/dev/null || echo "true")
+              if [ "$running" = "false" ]; then
+                code=$(docker inspect -f '{{.State.ExitCode}}' "$init_svc")
+                if [ "$code" != "0" ]; then
+                  echo "::error::Init container $init_svc exited with non-zero code $code"
+                  docker logs "$init_svc" || true
+                  exit 1
+                fi
+                echo "Init container $init_svc completed (exit 0)."
+                break
+              fi
+              if [ "$i" -eq 60 ]; then
+                echo "::error::Init container $init_svc timed out"
+                docker logs "$init_svc" || true
+                exit 1
+              fi
+              sleep 2
+            done
+          done
+
+      - name: Install monorepo workspace dependencies
+        run: npm ci
+
+      - name: Validate Prisma schema, generate client, run migrations & seed CI test database
+        run: |
+          npm run prisma:validate
+          npm run prisma:generate
+          npm run prisma:migrate
+          npm run prisma:seed
+
+      - name: Build @smart-lms/shared and @smart-lms/api
+        run: |
+          npm run build --workspace=@smart-lms/shared
+          npm run build --workspace=@smart-lms/api
+
+      - name: Strict TypeScript typecheck (shared, api, web) & Next.js ESLint
+        run: |
+          npx tsc -p packages/shared/tsconfig.json --noEmit
+          npx tsc -p apps/api/tsconfig.json --noEmit
+          npx tsc -p apps/web/tsconfig.json --noEmit
+          npm --prefix apps/web run lint
+
+      - name: Run Jest unit test suites (API & Web)
+        run: |
+          npm --prefix apps/api test -- --runInBand
+          npm --prefix apps/web test -- --runInBand
+
+      - name: Verify standalone BullMQ worker health probe (:4001/worker/health)
+        run: |
+          node apps/api/dist/main.worker.js &
+          WORKER_PID=$!
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:4001/worker/health >/dev/null 2>&1; then
+              echo "BullMQ worker health probe verified (200 OK):"
+              curl -fsS http://localhost:4001/worker/health
+              echo ""
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "::error::BullMQ worker health probe timed out on :4001/worker/health"
+              kill -TERM "$WORKER_PID" 2>/dev/null || true
+              exit 1
+            fi
+            sleep 1
+          done
+          kill -TERM "$WORKER_PID" 2>/dev/null || true
+          wait "$WORKER_PID" 2>/dev/null || true
+
+      - name: Run all Supertest API integration suites (US-001..US-033)
+        env:
+          NODE_OPTIONS: '--max-old-space-size=4096'
+        run: |
+          npm --prefix apps/api run test:e2e -- --forceExit
+
+      - name: Tear down CI backing Docker services
+        if: always()
+        run: docker compose down -v --remove-orphans || true
+
+  docker-build-verify:
+    name: Docker — Node 22 Multi-Stage Images (api, worker, web), OCI Labels & GHCR
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      ghcr_api_image: ${{ steps.meta.outputs.ghcr_api_image }}
+      ghcr_web_image: ${{ steps.meta.outputs.ghcr_web_image }}
+      api_image_digest: ${{ steps.build_api.outputs.digest }}
+      web_image_digest: ${{ steps.build_web.outputs.digest }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute lowercase GHCR image tags
+        id: meta
+        run: |
+          REPO_LC="${GITHUB_REPOSITORY,,}"
+          IS_MAIN="false"
+          if [ "${GITHUB_REF}" = "refs/heads/main" ] && [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+            IS_MAIN="true"
+          fi
+          echo "is_main=${IS_MAIN}" >> "$GITHUB_OUTPUT"
+          echo "ghcr_api_image=ghcr.io/${REPO_LC}/api:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "ghcr_web_image=ghcr.io/${REPO_LC}/web:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (main branch only)
+        if: steps.meta.outputs.is_main == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build (& push on main) production API image (node:22-alpine, target api, OCI revision label)
+        id: build_api
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/api.Dockerfile
+          target: api
+          push: ${{ steps.meta.outputs.is_main == 'true' }}
+          load: ${{ steps.meta.outputs.is_main != 'true' }}
+          tags: ${{ steps.meta.outputs.ghcr_api_image }}
+          build-args: |
+            GIT_COMMIT_SHA=${{ github.sha }}
+          cache-from: type=gha,scope=api-node22
+          cache-to: type=gha,mode=max,scope=api-node22
+
+      - name: Build production BullMQ Worker image (node:22-alpine, target worker — CI verification only)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/api.Dockerfile
+          target: worker
+          push: false
+          load: true
+          tags: smart-lms-worker:ci
+          build-args: |
+            GIT_COMMIT_SHA=${{ github.sha }}
+          cache-from: type=gha,scope=worker-node22
+          cache-to: type=gha,mode=max,scope=worker-node22
+
+      - name: Build (& push on main) production Next.js 14 Web image (OCI revision & NEXT_PUBLIC_API_URL labels)
+        id: build_web
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/web.Dockerfile
+          push: ${{ steps.meta.outputs.is_main == 'true' }}
+          load: ${{ steps.meta.outputs.is_main != 'true' }}
+          tags: ${{ steps.meta.outputs.ghcr_web_image }}
+          build-args: |
+            GIT_COMMIT_SHA=${{ github.sha }}
+            NEXT_PUBLIC_API_URL=${{ vars.PROD_NEXT_PUBLIC_API_URL || 'https://smart-lms.app/api/v1' }}
+          cache-from: type=gha,scope=web-node22
+          cache-to: type=gha,mode=max,scope=web-node22
+
+      - name: Verify OCI revision & com.smartlms.next_public_api_url labels on loaded images
+        if: steps.meta.outputs.is_main != 'true'
+        env:
+          GHCR_API_IMAGE: ${{ steps.meta.outputs.ghcr_api_image }}
+          GHCR_WEB_IMAGE: ${{ steps.meta.outputs.ghcr_web_image }}
+          EXPECTED_PUBLIC_URL: ${{ vars.PROD_NEXT_PUBLIC_API_URL || 'https://smart-lms.app/api/v1' }}
+        run: |
+          if [[ -d docker/aws || "${GITHUB_BASE_REF:-}" == "main" || "${GITHUB_REF:-}" == "refs/heads/main" ]]; then
+            API_REV="$(docker image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "${GHCR_API_IMAGE}")"
+            WEB_REV="$(docker image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "${GHCR_WEB_IMAGE}")"
+            WEB_URL="$(docker image inspect -f '{{ index .Config.Labels "com.smartlms.next_public_api_url" }}' "${GHCR_WEB_IMAGE}")"
+            if [ "${API_REV}" != "${GITHUB_SHA}" ] || [ "${WEB_REV}" != "${GITHUB_SHA}" ]; then
+              echo "::error::OCI revision label mismatch (api=${API_REV}, web=${WEB_REV}, expected=${GITHUB_SHA})"
+              exit 1
+            fi
+            if [ "${WEB_URL}" != "${EXPECTED_PUBLIC_URL}" ]; then
+              echo "::error::com.smartlms.next_public_api_url mismatch (got=${WEB_URL}, expected=${EXPECTED_PUBLIC_URL})"
+              exit 1
+            fi
+            echo "Verified OCI labels: revision=${GITHUB_SHA}, com.smartlms.next_public_api_url=${WEB_URL}"
+          fi
+
+  deploy-aws-ssm:
+    name: CD — Parameterized AWS SSM Deploy (ap-southeast-2, main)
+    runs-on: ubuntu-latest
+    needs:
+      - ci-quality-and-tests
+      - docker-build-verify
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    environment: production
+    concurrency:
+      group: smartlms-aws-production-cd
+      cancel-in-progress: false
+    permissions:
+      id-token: write
+      contents: read
+    timeout-minutes: 58
+
+    steps:
+      - name: Evaluate CD Review Gate (`CD_ENABLED`) & Strict `ap-southeast-2` SSM Configuration
+        id: gate
+        env:
+          CD_ENABLED: ${{ vars.CD_ENABLED }}
+          AWS_REGION: ${{ vars.AWS_REGION || 'ap-southeast-2' }}
+          AWS_OIDC_ROLE_ARN: ${{ vars.AWS_OIDC_ROLE_ARN }}
+          AWS_EC2_INSTANCE_ID: ${{ vars.AWS_EC2_INSTANCE_ID }}
+          AWS_SSM_DOCUMENT_NAME: ${{ vars.AWS_SSM_DOCUMENT_NAME || 'SmartLMS-Production-Deploy' }}
+          PROD_NEXT_PUBLIC_API_URL: ${{ vars.PROD_NEXT_PUBLIC_API_URL || 'https://smart-lms.app/api/v1' }}
+        run: |
+          if [ "${CD_ENABLED}" != "true" ] || [ -z "${AWS_OIDC_ROLE_ARN}" ] || [ -z "${AWS_EC2_INSTANCE_ID}" ]; then
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### ⏸️ AWS SSM Production CD (`ap-southeast-2` Sydney) — Review Gate Active (No Changes Sent to EC2)"
+              echo ""
+              echo "- **Verified \`main\` Commit SHA**: \`${GITHUB_SHA}\`"
+              echo "- **SSM Document**: \`${AWS_SSM_DOCUMENT_NAME}\` (zero arbitrary \`AWS-RunShellScript\`)"
+              echo "- **Pre-Built GHCR Images Ready**:"
+              echo "  - API: \`${{ needs.docker-build-verify.outputs.ghcr_api_image }}\` (\`${{ needs.docker-build-verify.outputs.api_image_digest }}\`)"
+              echo "  - Web: \`${{ needs.docker-build-verify.outputs.ghcr_web_image }}\` (\`${{ needs.docker-build-verify.outputs.web_image_digest }}\`)"
+              echo "- **Status**: \`CD_ENABLED\` is currently \`${CD_ENABLED:-false}\` (safe review mode)."
+              echo ""
+              echo "#### Checklist to Activate Zero-Port-22 AWS SSM CD (\`ap-southeast-2\`)"
+              echo "| Variable | Current State | Purpose |"
+              echo "| :--- | :---: | :--- |"
+              echo "| \`AWS_REGION\` | \`${AWS_REGION}\` | AWS Region (Sydney \`ap-southeast-2\`) |"
+              echo "| \`AWS_SSM_DOCUMENT_NAME\` | \`${AWS_SSM_DOCUMENT_NAME}\` | Custom parameterized SSM Command Document (\`docker/aws/ssm-deploy-document.json\`) |"
+              echo "| \`AWS_OIDC_ROLE_ARN\` | $( [ -n \"${AWS_OIDC_ROLE_ARN}\" ] && echo '✅ Set' || echo '⬜ Unset' ) | Least-privilege IAM Role ARN trusting immutable OIDC \`sub\` |"
+              echo "| \`AWS_EC2_INSTANCE_ID\` | $( [ -n \"${AWS_EC2_INSTANCE_ID}\" ] && echo '✅ Set' || echo '⬜ Unset' ) | Single exact EC2 Instance ID (\`^i-[0-9a-f]{8,17}$\`) |"
+              echo "| \`PROD_NEXT_PUBLIC_API_URL\` | \`${PROD_NEXT_PUBLIC_API_URL}\` | Build-time \`NEXT_PUBLIC_API_URL\` verified against OCI label & \`production.env\` |"
+              echo "| \`CD_ENABLED\` | \`${CD_ENABLED:-false}\` | Set to \`true\` after completing \`docker/aws/README_SSM_CICD.md\` setup |"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "CD review gate is active (CD_ENABLED=${CD_ENABLED:-false}); exiting 0 cleanly without touching EC2."
+            exit 0
+          fi
+
+          if ! printf '%s' "${AWS_EC2_INSTANCE_ID}" | grep -Eq '^i-[0-9a-f]{8,17}$'; then
+            echo "::error::AWS_EC2_INSTANCE_ID must be a single exact EC2 instance ID matching ^i-[0-9a-f]{8,17}$."
+            exit 1
+          fi
+
+          if ! printf '%s' "${AWS_SSM_DOCUMENT_NAME}" | grep -Eq '^[a-zA-Z0-9_.-]{3,128}$' || [ "${AWS_SSM_DOCUMENT_NAME}" = "AWS-RunShellScript" ]; then
+            echo "::error::AWS_SSM_DOCUMENT_NAME must reference the custom parameterized SSM document (AWS-RunShellScript is forbidden)."
+            exit 1
+          fi
+
+          echo "proceed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS Credentials via GitHub OIDC (`ap-southeast-2`, Zero Static Keys)
+        if: steps.gate.outputs.proceed == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_OIDC_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'ap-southeast-2' }}
+          role-session-name: smartlms-github-ssm-${{ github.run_id }}
+
+      - name: Trigger & Monitor Parameterized SSM Deployment (`SmartLMS-Production-Deploy`)
+        if: steps.gate.outputs.proceed == 'true'
+        env:
+          INSTANCE_ID: ${{ vars.AWS_EC2_INSTANCE_ID }}
+          SSM_DOC_NAME: ${{ vars.AWS_SSM_DOCUMENT_NAME || 'SmartLMS-Production-Deploy' }}
+          DEPLOY_SHA: ${{ github.sha }}
+          STRATEGY: ${{ inputs.image_strategy || vars.AWS_IMAGE_STRATEGY || 'build' }}
+          RAW_API_DIGEST: ${{ needs.docker-build-verify.outputs.api_image_digest }}
+          RAW_WEB_DIGEST: ${{ needs.docker-build-verify.outputs.web_image_digest }}
+        run: |
+          set -euo pipefail
+
+          # 1. Fail-closed active SSM command check (never re-dispatch while a command is active on EC2)
+          for active_status in Pending InProgress Delayed Cancelling; do
+            ACTIVE_CMD_JSON="$(aws ssm list-commands \
+              --instance-id "${INSTANCE_ID}" \
+              --filters "key=Status,value=${active_status}" \
+              --output json)"
+            ACTIVE_CMD_ID="$(printf '%s' "${ACTIVE_CMD_JSON}" | jq -r '.Commands[0].CommandId // empty')"
+            if [ -n "${ACTIVE_CMD_ID}" ]; then
+              echo "::error::Active SSM command ${ACTIVE_CMD_ID} (Status=${active_status}) is still active on ${INSTANCE_ID}. Refusing concurrent deployment dispatch."
+              exit 1
+            fi
+          done
+
+          API_DIGEST=""
+          WEB_DIGEST=""
+          if [ "${STRATEGY}" = "ghcr" ]; then
+            if printf '%s' "${RAW_API_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+              API_DIGEST="${RAW_API_DIGEST}"
+            fi
+            if printf '%s' "${RAW_WEB_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+              WEB_DIGEST="${RAW_WEB_DIGEST}"
+            fi
+          fi
+
+          PARAMS_JSON="$(jq -cn \
+            --arg sha "${DEPLOY_SHA}" \
+            --arg strategy "${STRATEGY}" \
+            --arg api_digest "${API_DIGEST}" \
+            --arg web_digest "${WEB_DIGEST}" \
+            '{
+              CommitSha: [$sha],
+              ImageStrategy: [$strategy],
+              ApiImageDigest: [$api_digest],
+              WebImageDigest: [$web_digest]
+            }')"
+
+          # 2. Single-attempt dispatch (AWS_MAX_ATTEMPTS=1) with 180s delivery timeout
+          #    Timeout hierarchy: 180s delivery + 2400s SSM execution (2580s max SSM lifecycle)
+          #      + 300s API/propagation buffer = 2880s (48m) wall-clock polling < 3480s (58m) job timeout
+          COMMAND_ID="$(AWS_MAX_ATTEMPTS=1 aws ssm send-command \
+            --instance-ids "${INSTANCE_ID}" \
+            --document-name "${SSM_DOC_NAME}" \
+            --comment "Smart LMS CD main@${DEPLOY_SHA:0:8} (run ${GITHUB_RUN_ID})" \
+            --parameters "${PARAMS_JSON}" \
+            --timeout-seconds 180 \
+            --query "Command.CommandId" \
+            --output text)"
+
+          echo "Dispatched SSM Document '${SSM_DOC_NAME}' (CommandId=${COMMAND_ID}) to ${INSTANCE_ID} for commit ${DEPLOY_SHA}."
+
+          # 3. Wall-clock SECONDS-bounded polling loop (POLL_TIMEOUT_SEC=2880s = 48m)
+          POLL_TIMEOUT_SEC=2880
+          POLL_INTERVAL_SEC=10
+          POLL_START_SEC="${SECONDS}"
+          POLL_COUNT=0
+          FINAL_STATUS=""
+
+          while [ "$(( SECONDS - POLL_START_SEC ))" -lt "${POLL_TIMEOUT_SEC}" ]; do
+            sleep "${POLL_INTERVAL_SEC}"
+            POLL_COUNT=$(( POLL_COUNT + 1 ))
+            ELAPSED_SEC=$(( SECONDS - POLL_START_SEC ))
+
+            set +e
+            STATUS_RAW="$(aws ssm get-command-invocation \
+              --cli-connect-timeout 5 \
+              --cli-read-timeout 15 \
+              --command-id "${COMMAND_ID}" \
+              --instance-id "${INSTANCE_ID}" \
+              --query "Status" \
+              --output text 2>&1)"
+            INV_RC=$?
+            set -e
+
+            if [ "${INV_RC}" -ne 0 ]; then
+              if [ "${ELAPSED_SEC}" -le 90 ] && printf '%s' "${STATUS_RAW}" | grep -Fq "InvocationDoesNotExist"; then
+                echo "[poll #${POLL_COUNT}, ${ELAPSED_SEC}s/${POLL_TIMEOUT_SEC}s] Waiting for SSM invocation registration (InvocationDoesNotExist)..."
+                continue
+              fi
+              echo "::error::Failed polling SSM CommandId=${COMMAND_ID} on ${INSTANCE_ID} at ${ELAPSED_SEC}s: ${STATUS_RAW}"
+              exit 1
+            fi
+
+            echo "[poll #${POLL_COUNT}, ${ELAPSED_SEC}s/${POLL_TIMEOUT_SEC}s] SSM Status=${STATUS_RAW}"
+            case "${STATUS_RAW}" in
+              Success|Failed|Cancelled|TimedOut)
+                FINAL_STATUS="${STATUS_RAW}"
+                break
+                ;;
+            esac
+          done
+
+          if [ -z "${FINAL_STATUS}" ]; then
+            echo "::error::SSM CommandId=${COMMAND_ID} on ${INSTANCE_ID} did not reach a terminal status within POLL_TIMEOUT_SEC=${POLL_TIMEOUT_SEC}s (48 min)! Refusing new dispatches until it terminates."
+            exit 1
+          fi
+
+          INVOCATION_JSON="$(aws ssm get-command-invocation \
+            --cli-connect-timeout 5 \
+            --cli-read-timeout 15 \
+            --command-id "${COMMAND_ID}" \
+            --instance-id "${INSTANCE_ID}" \
+            --output json)"
+
+          echo "=== Sanitized AWS SSM Deployment Output ==="
+          printf '%s' "${INVOCATION_JSON}" | jq -r '.StandardOutputContent // ""'
+
+          STDERR_OUT="$(printf '%s' "${INVOCATION_JSON}" | jq -r '.StandardErrorContent // ""')"
+          if [ -n "${STDERR_OUT}" ]; then
+            echo "=== AWS SSM StandardError ==="
+            printf '%s\n' "${STDERR_OUT}"
+          fi
+
+          if [ "${FINAL_STATUS}" != "Success" ]; then
+            echo "::error::AWS SSM deployment ended with status '${FINAL_STATUS}' (CommandId=${COMMAND_ID}). Controlled rollback executed on EC2 if armed."
+            exit 1
+          fi
+
+          echo "AWS SSM deployment succeeded for commit ${DEPLOY_SHA}!"
