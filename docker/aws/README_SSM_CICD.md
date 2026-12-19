@@ -42,8 +42,11 @@ Tài liệu này mô tả kiến trúc triển khai tự động (**Continuous D
 
 ### 1.7. Cổng Cây Thư Mục Sạch, Chống Hạ Cấp Ngược (`Anti-Downgrade`) & Đồng Bộ Chuỗi Timeout `t3.small`
 - **Clean Working Tree & Anti-Downgrade Gate** (ở CẢ `ssm-deploy-document.json` trước khi trích xuất VÀ `deploy-ec2.sh` Step 1): Từ chối deploy nếu working tree có file tracked bị sửa dở / kẹt `MERGE_HEAD`/`rebase`, hoặc nếu `INITIAL_HEAD` (`PREV_COMMIT`) không phải tổ tiên của `COMMIT_SHA` (chặn deploy lùi về commit `main` cũ trừ khi quản trị viên chạy thủ công trên EC2 với `ALLOW_BACKWARD_DEPLOY=true`).
-- **Đồng bộ phân cấp Timeout cho `t3.small` & Chống gửi lệnh SSM chồng lấn**:
-  - Trước khi gọi `aws ssm send-command`, workflow kiểm tra `aws ssm list-commands --instance-id "$INSTANCE_ID"` trên các trạng thái `Pending`, `InProgress`, `Delayed`, `Cancelling` — nếu còn lệnh đang chạy trên EC2 thì dừng fail-closed ngay, không bao giờ bắn đè deploy mới.
+- **Đồng bộ phân cấp Timeout cho `t3.small` & Cổng Chặn Lệnh SSM Chồng Lấn Toàn Vùng (`ap-southeast-2` Sydney)**:
+  - Trước khi gọi `aws ssm send-command`, workflow thực thi hai truy vấn `AWS_MAX_ATTEMPTS=1 aws ssm list-commands` ở cấp vùng (`ap-southeast-2` Sydney, **không truyền `--instance-id`** vì AWS SSM API cấm kết hợp `--instance-id` với `Status=Pending` và không chấp nhận `Delayed`/`Cancelling` trên bộ lọc `Status`):
+    1. `--filters "key=Status,value=Pending"`
+    2. `--filters "key=ExecutionStage,value=Executing"`
+    Nếu bất kỳ lệnh gọi API nào lỗi/trả JSON không hợp lệ hoặc tổng mảng `.Commands` (đã tự phân trang và gộp trùng theo `CommandId`) có `>= 1` lệnh đang `Pending`/`Executing`, workflow dừng **fail-closed (`exit 1`)** ngay lập tức và không bao giờ bắn đè deploy mới.
   - Gửi lệnh với `AWS_MAX_ATTEMPTS=1` (chống AWS CLI tự retry nhân đôi lệnh) và chuỗi timeout đồng bộ có buffer rõ ràng:
     - SSM delivery timeout: **`180s`** (`3m`)
     - SSM execution `timeoutSeconds` (`ssm-deploy-document.json`): **`2400s`** (`40m` -> tổng vòng đời SSM tối đa = **`2580s`** / `43m`)
@@ -51,8 +54,8 @@ Tài liệu này mô tả kiến trúc triển khai tự động (**Continuous D
     - GitHub Actions job `timeout-minutes`: **`58m`** (`3480s` = `2880s` polling + `600s` headroom cho OIDC, `list-commands`, log teardown)
     - Bất đẳng thức bắt buộc: **`180s + 2400s + 240s <= 2880s`** VÀ **`2880s + 300s <= 3480s`**.
 
-### 1.8. Bộ Kiểm Thử Hồi Quy Tự Động 16 Kịch Bản (`docker/aws/tests/test-deploy-rollback.sh`)
-Chạy tự động trên mọi lượt `push` / `pull_request` trong GitHub Actions CI, bao phủ toàn bộ 16 kịch bản: happy-path deploy + kiểm tra không rò rỉ canary/credential (Case 1), HTTP `502` verified rollback (Case 2), low-disk gate (Case 3), failed `prisma migrate deploy` không restart container sống (Case 4), SSM JSON schema/regex (Case 5), cổng `[SSM-FATAL]` chặn nhánh chưa merge `origin/main` (Case 6), `NOT NULL` & dirty `_prisma_migrations` (Case 7), `die()` trong hàm con + `SIGTERM` + `SIGKILL` `--recover-interrupted` & startup auto-recovery (Case 8), lỗi `psql` fail-closed (Case 9), bộ lexer SQL comment/optional-`COLUMN`/`git mv` rename & EC2 migration gate (Case 10), lỗi `pg_dump` trước khi arm & lỗi hậu kiểm rollback `ROLLBACK_INCOMPLETE` (Case 11), lỗi `pg_dump` đứt giữa dòng không để lại file rác & chặn nhầm DB `gitea_db` (Case 12), chặn dirty working tree & deploy lùi `V2 -> V1` (Case 13), kiểm toán phân cấp timeout `180 + 2400 < 2880 < 3480` + `AWS_MAX_ATTEMPTS=1` + `list-commands` guard (Case 14), khôi phục lỗi xoay tag `:previous` dở dang giữa chừng (Case 15), và chặn `DROP SCHEMA`, khối PL/pgSQL `DO` / `EXECUTE` động & giả mạo marker `-- expand-contract-approved` bên trong string/comment (Case 16).
+### 1.8. Bộ Kiểm Thử Hồi Quy Tự Động 17 Kịch Bản (`docker/aws/tests/test-deploy-rollback.sh`)
+Chạy tự động trên mọi lượt `push` / `pull_request` trong GitHub Actions CI, bao phủ toàn bộ 17 kịch bản: happy-path deploy + kiểm tra không rò rỉ canary/credential (Case 1), HTTP `502` verified rollback (Case 2), low-disk gate (Case 3), failed `prisma migrate deploy` không restart container sống (Case 4), SSM JSON schema/regex (Case 5), cổng `[SSM-FATAL]` chặn nhánh chưa merge `origin/main` (Case 6), `NOT NULL` & dirty `_prisma_migrations` (Case 7), `die()` trong hàm con + `SIGTERM` + `SIGKILL` `--recover-interrupted` & startup auto-recovery (Case 8), lỗi `psql` fail-closed (Case 9), bộ lexer SQL comment/optional-`COLUMN`/`git mv` rename & EC2 migration gate (Case 10), lỗi `pg_dump` trước khi arm & lỗi hậu kiểm rollback `ROLLBACK_INCOMPLETE` (Case 11), lỗi `pg_dump` đứt giữa dòng không để lại file rác & chặn nhầm DB `gitea_db` (Case 12), chặn dirty working tree & deploy lùi `V2 -> V1` (Case 13), kiểm toán phân cấp timeout `180 + 2400 < 2880 < 3480` + `AWS_MAX_ATTEMPTS=1` + bộ lọc hợp lệ của `list-commands` (Case 14), khôi phục lỗi xoay tag `:previous` dở dang giữa chừng (Case 15), chặn `DROP SCHEMA`, khối PL/pgSQL `DO` / `EXECUTE` động & giả mạo marker `-- expand-contract-approved` bên trong string/comment (Case 16), và kiểm thử thực thi hành vi cổng chặn `aws ssm list-commands` trích xuất trực tiếp từ `ci-cd.yml` với mock AWS CLI nghiêm ngặt (Case 17).
 
 ---
 
@@ -96,7 +99,7 @@ aws ssm create-document \
 }
 ```
 
-3. Gắn **Permissions Policy** tối thiểu (**0 `AWS-RunShellScript`, 0 wildcard instance**, cấp `ssm:ListCommands` + `ssm:GetCommandInvocation` cho cổng chặn lệnh chồng lấn và vòng lặp polling):
+3. Gắn **Permissions Policy** tối thiểu (**0 `AWS-RunShellScript`, 0 wildcard instance** — khóa `ssm:SendCommand` vào đúng `document/SmartLMS-Production-Deploy` + đúng EC2 instance ARN, khóa `ssm:GetCommandInvocation` vào `arn:aws:ssm:ap-southeast-2:<AWS_ACCOUNT_ID>:*`, và giới hạn hành động mức vùng `ssm:ListCommands` trên `"*"` bằng điều kiện `aws:RequestedRegion = ap-southeast-2` vì AWS IAM không hỗ trợ resource ARN cho `ssm:ListCommands`):
 
 ```json
 {
@@ -120,13 +123,21 @@ aws ssm create-document \
       "Resource": "arn:aws:ssm:ap-southeast-2:<AWS_ACCOUNT_ID>:document/SmartLMS-Production-Deploy"
     },
     {
-      "Sid": "AllowActiveCommandGuardAndInvocationPolling",
+      "Sid": "AllowGetCommandInvocationInSydneyAccount",
       "Effect": "Allow",
-      "Action": [
-        "ssm:ListCommands",
-        "ssm:GetCommandInvocation"
-      ],
-      "Resource": "*"
+      "Action": "ssm:GetCommandInvocation",
+      "Resource": "arn:aws:ssm:ap-southeast-2:<AWS_ACCOUNT_ID>:*"
+    },
+    {
+      "Sid": "AllowListCommandsInSydneyRegionOnly",
+      "Effect": "Allow",
+      "Action": "ssm:ListCommands",
+      "Resource": "*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestedRegion": "ap-southeast-2"
+        }
+      }
     }
   ]
 }
