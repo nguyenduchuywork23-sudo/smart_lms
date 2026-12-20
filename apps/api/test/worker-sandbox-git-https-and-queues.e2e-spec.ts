@@ -491,6 +491,9 @@ describe('PR #10 Hardening E2E: Student Git HTTPS Clone/Push, Multi-Layer Node 2
     const student1 = await ctx.prisma.user.findUniqueOrThrow({
       where: { email: 'student1@lms.edu' },
     });
+    const cs301Assignment = await ctx.prisma.assignment.findFirstOrThrow({
+      where: { sectionId: cs301.id },
+    });
 
     // 1. gitea-autograde synthetic health probe
     const q1Job = await producer
@@ -498,30 +501,31 @@ describe('PR #10 Hardening E2E: Student Git HTTPS Clone/Push, Multi-Layer Node 2
       .add('health-probe', { healthProbe: true });
 
     // 2. curriculum-unlock DAG evaluation job
-    const q3JobId = await producer.enqueueCurriculumUnlock({
+    const q3Job = await producer.enqueueCurriculumUnlock({
       sectionId: cs301.id,
       studentId: student1.id,
       triggerReason: CurriculumUnlockTriggerReason.HEARTBEAT_THRESHOLD,
     });
 
     // 3. telemetry-rollup section sweep job
-    const q4JobId = await producer.enqueueTelemetryRollup({
+    const q4Job = await producer.enqueueTelemetryRollup({
       mode: TelemetryRollupMode.SECTION_SWEEP,
       sectionId: cs301.id,
       triggeredAtIso: new Date().toISOString(),
     });
 
     // 4. academic-workflows: AT_RISK_SCAN, DEADLINE_NUDGE, and SYSTEM_BACKUP_SNAPSHOT
-    const [wfAtRiskId, wfNudgeId, wfBackupId] = await Promise.all([
+    const [wfAtRiskJob, wfNudgeJob, wfBackupJob] = await Promise.all([
       producer.enqueueAcademicWorkflow({
         workflowType: AcademicWorkflowType.AT_RISK_SCAN,
         sectionId: cs301.id,
-        inactivityDaysThreshold: 7,
+        triggeredAtIso: new Date().toISOString(),
       }),
       producer.enqueueAcademicWorkflow({
         workflowType: AcademicWorkflowType.DEADLINE_NUDGE,
         sectionId: cs301.id,
-        windowHours: 48,
+        assignmentId: cs301Assignment.id,
+        hoursRemaining: 48,
       }),
       producer.enqueueAcademicWorkflow({
         workflowType: AcademicWorkflowType.SYSTEM_BACKUP_SNAPSHOT,
@@ -531,11 +535,11 @@ describe('PR #10 Hardening E2E: Student Git HTTPS Clone/Push, Multi-Layer Node 2
 
     const trackedJobs: ReadonlyArray<{ readonly queue: string; readonly jobId: string }> = [
       { queue: 'gitea-autograde', jobId: String(q1Job.id) },
-      { queue: 'curriculum-unlock', jobId: q3JobId },
-      { queue: 'telemetry-rollup', jobId: q4JobId },
-      { queue: 'academic-workflows', jobId: wfAtRiskId },
-      { queue: 'academic-workflows', jobId: wfNudgeId },
-      { queue: 'academic-workflows', jobId: wfBackupId },
+      { queue: 'curriculum-unlock', jobId: String(q3Job.id) },
+      { queue: 'telemetry-rollup', jobId: String(q4Job.id) },
+      { queue: 'academic-workflows', jobId: String(wfAtRiskJob.id) },
+      { queue: 'academic-workflows', jobId: String(wfNudgeJob.id) },
+      { queue: 'academic-workflows', jobId: String(wfBackupJob.id) },
     ];
 
     for (const item of trackedJobs) {
