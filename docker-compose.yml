@@ -246,6 +246,16 @@ services:
       target: worker
     container_name: smart_lms_worker
     restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 96
+    mem_limit: 384m
+    memswap_limit: 640m
+    cpus: 0.75
     depends_on:
       postgres:
         condition: service_healthy
@@ -261,7 +271,10 @@ services:
         condition: service_completed_successfully
     environment:
       NODE_ENV: production
+      HOME: "/tmp"
+      NODE_OPTIONS: "--max-old-space-size=256"
       WORKER_PORT: "4001"
+      WORKER_CONCURRENCY: "${WORKER_CONCURRENCY:-1}"
       RUN_MIGRATIONS: "false"
       DATABASE_URL: postgresql://${POSTGRES_USER:-lms_user}:${POSTGRES_PASSWORD:-SmartLmsPgSecret2026!}@postgres:5432/${POSTGRES_DB:-smart_lms}?schema=public
       REDIS_HOST: redis
@@ -270,11 +283,7 @@ services:
       REDIS_CACHE_DB: ${REDIS_CACHE_DB:-0}
       REDIS_QUEUE_DB: ${REDIS_QUEUE_DB:-1}
       REDIS_URL: redis://:${REDIS_PASSWORD:-SmartLmsRedisSecret2026!}@redis:6379/${REDIS_CACHE_DB:-0}
-      JWT_SECRET: ${JWT_SECRET:-smart_lms_jwt_access_secret_key_2026_min_32_chars_secure}
-      TOTP_ENCRYPTION_KEY: ${TOTP_ENCRYPTION_KEY:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}
       SETTINGS_ENCRYPTION_KEY: ${SETTINGS_ENCRYPTION_KEY:-fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210}
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-lms_minio_admin}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-SmartLmsMinioSecret2026!}
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-lms_minio_admin}
       MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-SmartLmsMinioSecret2026!}
       MINIO_REGION: ${MINIO_REGION:-us-east-1}
@@ -297,7 +306,8 @@ services:
       GITEA_ADMIN_TOKEN: ${GITEA_ADMIN_TOKEN:-}
       GITEA_WEBHOOK_SECRET: ${GITEA_WEBHOOK_SECRET:-smart_lms_gitea_webhook_hmac_secret_2026}
     tmpfs:
-      - /tmp/autograde-work:rw,exec,size=512m
+      - /tmp:rw,noexec,nosuid,nodev,size=32m
+      - /tmp/autograde-work:rw,nosuid,nodev,size=128m
     volumes:
       - gitea_bootstrap:/gitea-bootstrap:ro
     healthcheck:

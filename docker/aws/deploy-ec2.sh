@@ -58,12 +58,15 @@ IMAGE_STRATEGY="${IMAGE_STRATEGY:-build}"
 GHCR_REPO="${GHCR_REPO:-nguyenduchuywork23-sudo/smart_lms}"
 GHCR_API_IMAGE="${GHCR_API_IMAGE:-}"
 GHCR_WEB_IMAGE="${GHCR_WEB_IMAGE:-}"
+GHCR_WORKER_IMAGE="${GHCR_WORKER_IMAGE:-}"
 API_IMAGE_DIGEST="${API_IMAGE_DIGEST:-}"
 WEB_IMAGE_DIGEST="${WEB_IMAGE_DIGEST:-}"
+WORKER_IMAGE_DIGEST="${WORKER_IMAGE_DIGEST:-}"
 GHCR_TOKEN_FILE="${GHCR_TOKEN_FILE:-${RUNTIME_CONFIG_DIR}/ghcr_token}"
 GHCR_USER="${GHCR_USER:-nguyenduchuywork23-sudo}"
 
 DEPLOY_ENABLE_WORKER="${DEPLOY_ENABLE_WORKER:-false}"
+WORKER_COMPOSE_PROFILE="${WORKER_COMPOSE_PROFILE:-autograde-disabled}"
 ALLOW_BACKWARD_DEPLOY="${ALLOW_BACKWARD_DEPLOY:-false}"
 
 HEALTH_TIMEOUT_SEC="${HEALTH_TIMEOUT_SEC:-90}"
@@ -75,8 +78,10 @@ WEB_LOGIN_URL="${WEB_LOGIN_URL:-http://127.0.0.1:3000/login}"
 
 ROLLBACK_API_REF="smartlms-rollback/api:previous"
 ROLLBACK_WEB_REF="smartlms-rollback/web:previous"
+ROLLBACK_WORKER_REF="smartlms-rollback/worker:previous"
 ROLLBACK_API_N2_REF="smartlms-rollback/api:n-2"
 ROLLBACK_WEB_N2_REF="smartlms-rollback/web:n-2"
+ROLLBACK_WORKER_N2_REF="smartlms-rollback/worker:n-2"
 
 log() {
   printf '[smartlms-deploy %s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"
@@ -122,8 +127,12 @@ PREV_API_ID=""
 PREV_API_TAG=""
 PREV_WEB_ID=""
 PREV_WEB_TAG=""
+PREV_WORKER_ID=""
+PREV_WORKER_TAG=""
+PREV_WORKER_WAS_RUNNING="false"
 PREEXISTING_RB_API_ID=""
 PREEXISTING_RB_WEB_ID=""
+PREEXISTING_RB_WORKER_ID=""
 HAD_RUNTIME_API_DOCKERFILE=0
 PRE_RUNTIME_API_DF_SHA=""
 HAD_RUNTIME_WEB_DOCKERFILE=0
@@ -202,8 +211,12 @@ PREV_API_ID=${PREV_API_ID}
 PREV_API_TAG=${PREV_API_TAG}
 PREV_WEB_ID=${PREV_WEB_ID}
 PREV_WEB_TAG=${PREV_WEB_TAG}
+PREV_WORKER_ID=${PREV_WORKER_ID}
+PREV_WORKER_TAG=${PREV_WORKER_TAG}
+PREV_WORKER_WAS_RUNNING=${PREV_WORKER_WAS_RUNNING}
 PREEXISTING_RB_API_ID=${PREEXISTING_RB_API_ID}
 PREEXISTING_RB_WEB_ID=${PREEXISTING_RB_WEB_ID}
+PREEXISTING_RB_WORKER_ID=${PREEXISTING_RB_WORKER_ID}
 HAD_RUNTIME_API_DOCKERFILE=${HAD_RUNTIME_API_DOCKERFILE}
 PRE_RUNTIME_API_DF_SHA=${PRE_RUNTIME_API_DF_SHA}
 HAD_RUNTIME_WEB_DOCKERFILE=${HAD_RUNTIME_WEB_DOCKERFILE}
@@ -227,8 +240,12 @@ SAVED_PREV_API_ID=""
 SAVED_PREV_API_TAG=""
 SAVED_PREV_WEB_ID=""
 SAVED_PREV_WEB_TAG=""
+SAVED_PREV_WORKER_ID=""
+SAVED_PREV_WORKER_TAG=""
+SAVED_PREV_WORKER_WAS_RUNNING="false"
 SAVED_PREEXISTING_RB_API_ID=""
 SAVED_PREEXISTING_RB_WEB_ID=""
+SAVED_PREEXISTING_RB_WORKER_ID=""
 SAVED_HAD_RUNTIME_API_DOCKERFILE=0
 SAVED_PRE_RUNTIME_API_DF_SHA=""
 SAVED_HAD_RUNTIME_WEB_DOCKERFILE=0
@@ -252,8 +269,12 @@ load_persisted_deploy_state() {
   SAVED_PREV_API_TAG=""
   SAVED_PREV_WEB_ID=""
   SAVED_PREV_WEB_TAG=""
+  SAVED_PREV_WORKER_ID=""
+  SAVED_PREV_WORKER_TAG=""
+  SAVED_PREV_WORKER_WAS_RUNNING="false"
   SAVED_PREEXISTING_RB_API_ID=""
   SAVED_PREEXISTING_RB_WEB_ID=""
+  SAVED_PREEXISTING_RB_WORKER_ID=""
   SAVED_HAD_RUNTIME_API_DOCKERFILE=0
   SAVED_PRE_RUNTIME_API_DF_SHA=""
   SAVED_HAD_RUNTIME_WEB_DOCKERFILE=0
@@ -277,8 +298,12 @@ load_persisted_deploy_state() {
       PREV_API_TAG) SAVED_PREV_API_TAG="${v}" ;;
       PREV_WEB_ID) SAVED_PREV_WEB_ID="${v}" ;;
       PREV_WEB_TAG) SAVED_PREV_WEB_TAG="${v}" ;;
+      PREV_WORKER_ID) SAVED_PREV_WORKER_ID="${v}" ;;
+      PREV_WORKER_TAG) SAVED_PREV_WORKER_TAG="${v}" ;;
+      PREV_WORKER_WAS_RUNNING) SAVED_PREV_WORKER_WAS_RUNNING="${v}" ;;
       PREEXISTING_RB_API_ID) SAVED_PREEXISTING_RB_API_ID="${v}" ;;
       PREEXISTING_RB_WEB_ID) SAVED_PREEXISTING_RB_WEB_ID="${v}" ;;
+      PREEXISTING_RB_WORKER_ID) SAVED_PREEXISTING_RB_WORKER_ID="${v}" ;;
       HAD_RUNTIME_API_DOCKERFILE) SAVED_HAD_RUNTIME_API_DOCKERFILE="${v}" ;;
       PRE_RUNTIME_API_DF_SHA) SAVED_PRE_RUNTIME_API_DF_SHA="${v}" ;;
       HAD_RUNTIME_WEB_DOCKERFILE) SAVED_HAD_RUNTIME_WEB_DOCKERFILE="${v}" ;;
@@ -573,6 +598,30 @@ verify_web_http_200() {
   return 1
 }
 
+verify_worker_healthy() {
+  local label="$1"
+  local timeout_sec="$2"
+  local elapsed=0
+  local w_running="false"
+  local w_body=""
+
+  while (( elapsed < timeout_sec )); do
+    w_running="$(docker_cmd inspect -f '{{.State.Running}}' smart_lms_worker 2>/dev/null || echo 'false')"
+    if [[ "${w_running}" == "true" ]]; then
+      w_body="$(docker_cmd exec smart_lms_worker wget -qO- http://127.0.0.1:4001/worker/health 2>/dev/null || echo '')"
+      if printf '%s' "${w_body}" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+        log "Healthcheck OK: ${label} (:4001/worker/health -> status=ok) in ${elapsed}s."
+        return 0
+      fi
+    fi
+    sleep "${HEALTH_POLL_INTERVAL_SEC}"
+    elapsed=$(( elapsed + HEALTH_POLL_INTERVAL_SEC ))
+  done
+
+  log "Healthcheck FAILED after ${timeout_sec}s: ${label} (running=${w_running}, body=${w_body:0:120})"
+  return 1
+}
+
 # Core step-by-step post-condition verified rollback/recovery engine.
 # mode_arg: "in-process" (during active deploy failure) or "persisted-recovery" (--recover-interrupted / startup auto-recovery)
 execute_verified_rollback_steps() {
@@ -652,6 +701,7 @@ execute_verified_rollback_steps() {
   # Step 3: Restore active service image tags & :previous rollback tags, verifying exact Docker image IDs
   local target_api_tag="${PREV_API_TAG:-smart_lms-api}"
   local target_web_tag="${PREV_WEB_TAG:-smart_lms-web}"
+  local target_worker_tag="${PREV_WORKER_TAG:-smart_lms-worker}"
   local inspected_id
 
   if [[ -n "${PREV_API_ID}" ]]; then
@@ -676,6 +726,19 @@ execute_verified_rollback_steps() {
       if [[ "${inspected_id}" != "${PREV_WEB_ID}" ]]; then
         ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
         log "[ROLLBACK_ERROR] Step 3: ${target_web_tag} image ID '${inspected_id}' != expected '${PREV_WEB_ID}'."
+      fi
+    fi
+  fi
+
+  if [[ -n "${PREV_WORKER_ID}" ]]; then
+    if ! docker_cmd tag "${PREV_WORKER_ID}" "${target_worker_tag}" >/dev/null 2>&1; then
+      ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+      log "[ROLLBACK_ERROR] Step 3: failed tagging PREV_WORKER_ID (${PREV_WORKER_ID}) -> ${target_worker_tag}."
+    else
+      inspected_id="$(docker_cmd image inspect -f '{{.Id}}' "${target_worker_tag}" 2>/dev/null || echo '')"
+      if [[ "${inspected_id}" != "${PREV_WORKER_ID}" ]]; then
+        ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+        log "[ROLLBACK_ERROR] Step 3: ${target_worker_tag} image ID '${inspected_id}' != expected '${PREV_WORKER_ID}'."
       fi
     fi
   fi
@@ -735,6 +798,33 @@ execute_verified_rollback_steps() {
         log "[ROLLBACK_ERROR] Step 3: ${ROLLBACK_WEB_REF} ('${inspected_id}') or ${ROLLBACK_WEB_N2_REF} ('${inspected_n2_id}') could not be removed."
       fi
     fi
+
+    if [[ -n "${PREEXISTING_RB_WORKER_ID}" ]]; then
+      if ! docker_cmd tag "${PREEXISTING_RB_WORKER_ID}" "${ROLLBACK_WORKER_REF}" >/dev/null 2>&1; then
+        ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+        log "[ROLLBACK_ERROR] Step 3: failed tagging pre-existing '${PREEXISTING_RB_WORKER_ID}' -> '${ROLLBACK_WORKER_REF}'."
+      fi
+      docker_cmd rmi "${ROLLBACK_WORKER_N2_REF}" >/dev/null 2>&1 || true
+      inspected_id="$(docker_cmd image inspect -f '{{.Id}}' "${ROLLBACK_WORKER_REF}" 2>/dev/null || echo '')"
+      if [[ "${inspected_id}" != "${PREEXISTING_RB_WORKER_ID}" ]]; then
+        ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+        log "[ROLLBACK_ERROR] Step 3: ${ROLLBACK_WORKER_REF} image ID '${inspected_id}' != expected pre-existing '${PREEXISTING_RB_WORKER_ID}'."
+      fi
+      inspected_n2_id="$(docker_cmd image inspect -f '{{.Id}}' "${ROLLBACK_WORKER_N2_REF}" 2>/dev/null || echo '')"
+      if [[ -n "${inspected_n2_id}" ]]; then
+        ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+        log "[ROLLBACK_ERROR] Step 3: temporary ${ROLLBACK_WORKER_N2_REF} still exists ('${inspected_n2_id}') after rollback."
+      fi
+    else
+      docker_cmd rmi "${ROLLBACK_WORKER_REF}" >/dev/null 2>&1 || true
+      docker_cmd rmi "${ROLLBACK_WORKER_N2_REF}" >/dev/null 2>&1 || true
+      inspected_id="$(docker_cmd image inspect -f '{{.Id}}' "${ROLLBACK_WORKER_REF}" 2>/dev/null || echo '')"
+      inspected_n2_id="$(docker_cmd image inspect -f '{{.Id}}' "${ROLLBACK_WORKER_N2_REF}" 2>/dev/null || echo '')"
+      if [[ -n "${inspected_id}" || -n "${inspected_n2_id}" ]]; then
+        ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+        log "[ROLLBACK_ERROR] Step 3: ${ROLLBACK_WORKER_REF} ('${inspected_id}') or ${ROLLBACK_WORKER_N2_REF} ('${inspected_n2_id}') could not be removed."
+      fi
+    fi
   fi
 
   # Step 4: Container restoration & live container image-ID + HTTP 200 verification
@@ -784,6 +874,36 @@ execute_verified_rollback_steps() {
     if ! verify_web_http_200 "Rollback Web" "${ROLLBACK_HEALTH_TIMEOUT_SEC}"; then
       ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
       log "[ROLLBACK_ERROR] Step 4: Rollback Web HTTP 200 healthcheck failed."
+    fi
+
+    if [[ "${PREV_WORKER_WAS_RUNNING}" == "true" ]]; then
+      if ! COMPOSE_PROFILES="${WORKER_COMPOSE_PROFILE}" "${COMPOSE_WRAPPER}" up -d --no-deps --no-build worker; then
+        ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+        log "[ROLLBACK_ERROR] Step 4: compose up -d --no-deps --no-build worker failed."
+      fi
+      if [[ -n "${PREV_WORKER_ID}" ]]; then
+        local live_worker_id
+        live_worker_id="$(docker_cmd inspect -f '{{.Image}}' smart_lms_worker 2>/dev/null || echo '')"
+        if [[ "${live_worker_id}" != "${PREV_WORKER_ID}" ]]; then
+          ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+          log "[ROLLBACK_ERROR] Step 4: running smart_lms_worker image '${live_worker_id}' != expected PREV_WORKER_ID '${PREV_WORKER_ID}'."
+        fi
+      fi
+      if ! verify_worker_healthy "Rollback Worker" "${ROLLBACK_HEALTH_TIMEOUT_SEC}"; then
+        ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+        log "[ROLLBACK_ERROR] Step 4: Rollback Worker :4001/worker/health check failed."
+      fi
+    else
+      local rb_worker_running
+      rb_worker_running="$(docker_cmd inspect -f '{{.State.Running}}' smart_lms_worker 2>/dev/null || echo 'false')"
+      if [[ "${rb_worker_running}" == "true" ]]; then
+        COMPOSE_PROFILES="${WORKER_COMPOSE_PROFILE}" "${COMPOSE_WRAPPER}" stop worker >/dev/null 2>&1 || docker_cmd stop smart_lms_worker >/dev/null 2>&1 || true
+        rb_worker_running="$(docker_cmd inspect -f '{{.State.Running}}' smart_lms_worker 2>/dev/null || echo 'false')"
+        if [[ "${rb_worker_running}" == "true" ]]; then
+          ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+          log "[ROLLBACK_ERROR] Step 4: failed stopping smart_lms_worker when PREV_WORKER_WAS_RUNNING=false."
+        fi
+      fi
     fi
 
     log "Rollback container status:"
@@ -880,8 +1000,12 @@ recover_from_persisted_state() {
   PREV_API_TAG="${SAVED_PREV_API_TAG}"
   PREV_WEB_ID="${SAVED_PREV_WEB_ID}"
   PREV_WEB_TAG="${SAVED_PREV_WEB_TAG}"
+  PREV_WORKER_ID="${SAVED_PREV_WORKER_ID}"
+  PREV_WORKER_TAG="${SAVED_PREV_WORKER_TAG}"
+  PREV_WORKER_WAS_RUNNING="${SAVED_PREV_WORKER_WAS_RUNNING}"
   PREEXISTING_RB_API_ID="${SAVED_PREEXISTING_RB_API_ID}"
   PREEXISTING_RB_WEB_ID="${SAVED_PREEXISTING_RB_WEB_ID}"
+  PREEXISTING_RB_WORKER_ID="${SAVED_PREEXISTING_RB_WORKER_ID}"
   HAD_RUNTIME_API_DOCKERFILE="${SAVED_HAD_RUNTIME_API_DOCKERFILE}"
   PRE_RUNTIME_API_DF_SHA="${SAVED_PRE_RUNTIME_API_DF_SHA}"
   HAD_RUNTIME_WEB_DOCKERFILE="${SAVED_HAD_RUNTIME_WEB_DOCKERFILE}"
@@ -932,6 +1056,14 @@ if [[ "${RECOVER_ONLY_MODE}" != "true" ]]; then
 
   if [[ -n "${WEB_IMAGE_DIGEST}" && ! "${WEB_IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
     die "Invalid WEB_IMAGE_DIGEST '${WEB_IMAGE_DIGEST}' (expected sha256:<64-hex>)."
+  fi
+
+  if [[ -n "${WORKER_IMAGE_DIGEST}" && ! "${WORKER_IMAGE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    die "Invalid WORKER_IMAGE_DIGEST '${WORKER_IMAGE_DIGEST}' (expected sha256:<64-hex>)."
+  fi
+
+  if [[ "${DEPLOY_ENABLE_WORKER}" != "false" && "${DEPLOY_ENABLE_WORKER}" != "true" ]]; then
+    die "Invalid DEPLOY_ENABLE_WORKER '${DEPLOY_ENABLE_WORKER}' (expected 'false' or 'true')."
   fi
 fi
 
@@ -1117,8 +1249,20 @@ PREV_API_TAG="$(docker_cmd inspect -f '{{.Config.Image}}' smart_lms_api 2>/dev/n
 PREV_API_ID="$(docker_cmd inspect -f '{{.Image}}' smart_lms_api 2>/dev/null || echo '')"
 PREV_WEB_TAG="$(docker_cmd inspect -f '{{.Config.Image}}' smart_lms_web 2>/dev/null || echo '')"
 PREV_WEB_ID="$(docker_cmd inspect -f '{{.Image}}' smart_lms_web 2>/dev/null || echo '')"
+PREV_WORKER_WAS_RUNNING="$(docker_cmd inspect -f '{{.State.Running}}' smart_lms_worker 2>/dev/null || echo 'false')"
+[[ "${PREV_WORKER_WAS_RUNNING}" == "true" ]] || PREV_WORKER_WAS_RUNNING="false"
+PREV_WORKER_TAG="$(docker_cmd inspect -f '{{.Config.Image}}' smart_lms_worker 2>/dev/null || echo '')"
+PREV_WORKER_ID="$(docker_cmd inspect -f '{{.Image}}' smart_lms_worker 2>/dev/null || echo '')"
+if [[ -z "${PREV_WORKER_ID}" && -n "${PREV_WORKER_TAG}" ]]; then
+  PREV_WORKER_ID="$(docker_cmd image inspect -f '{{.Id}}' "${PREV_WORKER_TAG}" 2>/dev/null || echo '')"
+fi
+if [[ -z "${PREV_WORKER_ID}" ]]; then
+  PREV_WORKER_ID="$(docker_cmd image inspect -f '{{.Id}}' "smart_lms-worker" 2>/dev/null || echo '')"
+  [[ -n "${PREV_WORKER_ID}" && -z "${PREV_WORKER_TAG}" ]] && PREV_WORKER_TAG="smart_lms-worker"
+fi
 PREEXISTING_RB_API_ID="$(docker_cmd image inspect -f '{{.Id}}' "${ROLLBACK_API_REF}" 2>/dev/null || echo '')"
 PREEXISTING_RB_WEB_ID="$(docker_cmd image inspect -f '{{.Id}}' "${ROLLBACK_WEB_REF}" 2>/dev/null || echo '')"
+PREEXISTING_RB_WORKER_ID="$(docker_cmd image inspect -f '{{.Id}}' "${ROLLBACK_WORKER_REF}" 2>/dev/null || echo '')"
 
 rm -rf "${PERSISTED_STAGE_DIR}" 2>/dev/null || true
 mkdir -p "${PERSISTED_STAGE_DIR}"
@@ -1170,11 +1314,20 @@ else
   docker_cmd rmi "${ROLLBACK_WEB_N2_REF}" >/dev/null 2>&1 || true
 fi
 
+if [[ -n "${PREEXISTING_RB_WORKER_ID}" ]]; then
+  docker_cmd tag "${PREEXISTING_RB_WORKER_ID}" "${ROLLBACK_WORKER_N2_REF}"
+else
+  docker_cmd rmi "${ROLLBACK_WORKER_N2_REF}" >/dev/null 2>&1 || true
+fi
+
 if [[ -n "${PREV_API_ID}" ]]; then
   docker_cmd tag "${PREV_API_ID}" "${ROLLBACK_API_REF}"
 fi
 if [[ -n "${PREV_WEB_ID}" ]]; then
   docker_cmd tag "${PREV_WEB_ID}" "${ROLLBACK_WEB_REF}"
+fi
+if [[ -n "${PREV_WORKER_ID}" ]]; then
+  docker_cmd tag "${PREV_WORKER_ID}" "${ROLLBACK_WORKER_REF}"
 fi
 
 ROLLBACK_TAGS_ROTATED="true"
@@ -1196,16 +1349,26 @@ PHASE="DOCKERFILES_SYNCED"
 write_deploy_state_atomic
 
 run_sequential_ec2_build() {
-  log "Mode B (Sequential EC2 Build): Building 'api' image (1/2)..."
+  local total_steps="2"
+  [[ "${DEPLOY_ENABLE_WORKER}" == "true" ]] && total_steps="3"
+
+  log "Mode B (Sequential EC2 Build): Building 'api' image (1/${total_steps})..."
   "${COMPOSE_WRAPPER}" build \
     --build-arg "GIT_COMMIT_SHA=${DEPLOY_COMMIT_SHA}" \
     api
 
-  log "Mode B (Sequential EC2 Build): Building 'web' image (2/2) with validated NEXT_PUBLIC_API_URL..."
+  log "Mode B (Sequential EC2 Build): Building 'web' image (2/${total_steps}) with validated NEXT_PUBLIC_API_URL..."
   "${COMPOSE_WRAPPER}" build \
     --build-arg "GIT_COMMIT_SHA=${DEPLOY_COMMIT_SHA}" \
     --build-arg "NEXT_PUBLIC_API_URL=${RESOLVED_NEXT_PUBLIC_API_URL}" \
     web
+
+  if [[ "${DEPLOY_ENABLE_WORKER}" == "true" ]]; then
+    log "Mode B (Sequential EC2 Build): Building 'worker' image (3/${total_steps}, profile=${WORKER_COMPOSE_PROFILE})..."
+    COMPOSE_PROFILES="${WORKER_COMPOSE_PROFILE}" "${COMPOSE_WRAPPER}" build \
+      --build-arg "GIT_COMMIT_SHA=${DEPLOY_COMMIT_SHA}" \
+      worker
+  fi
 }
 
 try_pull_and_verify_ghcr_images() {
@@ -1242,19 +1405,41 @@ try_pull_and_verify_ghcr_images() {
     web_ref="ghcr.io/${repo_lc}/web:sha-${DEPLOY_COMMIT_SHA}"
   fi
 
-  log "Mode A (GHCR): Pulling '${api_ref}' and '${web_ref}'..."
+  local worker_ref=""
+  if [[ "${DEPLOY_ENABLE_WORKER}" == "true" ]]; then
+    if [[ -n "${WORKER_IMAGE_DIGEST}" ]]; then
+      worker_ref="ghcr.io/${repo_lc}/worker@${WORKER_IMAGE_DIGEST}"
+    elif [[ -n "${GHCR_WORKER_IMAGE}" ]]; then
+      worker_ref="${GHCR_WORKER_IMAGE}"
+    else
+      worker_ref="ghcr.io/${repo_lc}/worker:sha-${DEPLOY_COMMIT_SHA}"
+    fi
+  fi
+
+  log "Mode A (GHCR): Pulling '${api_ref}' and '${web_ref}'${worker_ref:+ and '${worker_ref}'}..."
   if ! docker_cmd pull "${api_ref}" || ! docker_cmd pull "${web_ref}"; then
     log "WARNING: [GHCR_PULL_FALLBACK] Unable to pull GHCR images (auth not configured or registry unavailable). Falling back to Mode B sequential build."
     return 1
   fi
+  if [[ -n "${worker_ref}" ]] && ! docker_cmd pull "${worker_ref}"; then
+    log "WARNING: [GHCR_PULL_FALLBACK] Unable to pull GHCR worker image '${worker_ref}'. Falling back to Mode B sequential build."
+    return 1
+  fi
 
-  local api_rev web_rev web_baked_url
+  local api_rev web_rev worker_rev web_baked_url
   api_rev="$(docker_cmd image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "${api_ref}" 2>/dev/null || echo '')"
   web_rev="$(docker_cmd image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "${web_ref}" 2>/dev/null || echo '')"
   web_baked_url="$(docker_cmd image inspect -f '{{ index .Config.Labels "com.smartlms.next_public_api_url" }}' "${web_ref}" 2>/dev/null || echo '')"
 
   if [[ "${api_rev}" != "${DEPLOY_COMMIT_SHA}" || "${web_rev}" != "${DEPLOY_COMMIT_SHA}" ]]; then
     die "GHCR OCI revision label mismatch (expected '${DEPLOY_COMMIT_SHA}', got api='${api_rev}', web='${web_rev}'). Refusing deployment."
+  fi
+
+  if [[ -n "${worker_ref}" ]]; then
+    worker_rev="$(docker_cmd image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "${worker_ref}" 2>/dev/null || echo '')"
+    if [[ "${worker_rev}" != "${DEPLOY_COMMIT_SHA}" ]]; then
+      die "GHCR OCI revision label mismatch on worker image (expected '${DEPLOY_COMMIT_SHA}', got worker='${worker_rev}'). Refusing deployment."
+    fi
   fi
 
   if [[ -z "${web_baked_url}" ]] || [[ "${web_baked_url}" =~ ^https?://(localhost|127\.0\.0\.1)([:/]|$) ]]; then
@@ -1267,7 +1452,10 @@ try_pull_and_verify_ghcr_images() {
 
   docker_cmd tag "${api_ref}" "${PREV_API_TAG:-smart_lms-api}" || die "Failed tagging GHCR API image '${api_ref}'."
   docker_cmd tag "${web_ref}" "${PREV_WEB_TAG:-smart_lms-web}" || die "Failed tagging GHCR Web image '${web_ref}'."
-  log "Mode A (GHCR): Verified OCI revision + NEXT_PUBLIC_API_URL parity and tagged api & web images."
+  if [[ -n "${worker_ref}" ]]; then
+    docker_cmd tag "${worker_ref}" "${PREV_WORKER_TAG:-smart_lms-worker}" || die "Failed tagging GHCR Worker image '${worker_ref}'."
+  fi
+  log "Mode A (GHCR): Verified OCI revision + NEXT_PUBLIC_API_URL parity and tagged images."
   return 0
 }
 
@@ -1335,16 +1523,18 @@ log "Updating 'web' container (--no-deps --no-build, strategy=${EFFECTIVE_IMAGE_
 verify_web_http_200 "Web (:3000/api/health + /login)" "${HEALTH_TIMEOUT_SEC}"
 
 if [[ "${DEPLOY_ENABLE_WORKER}" == "true" ]]; then
-  log "DEPLOY_ENABLE_WORKER=true: Building and starting 'worker' container..."
-  if [[ "${EFFECTIVE_IMAGE_STRATEGY}" != "ghcr" ]]; then
-    "${COMPOSE_WRAPPER}" build --build-arg "GIT_COMMIT_SHA=${DEPLOY_COMMIT_SHA}" worker
-  fi
-  "${COMPOSE_WRAPPER}" up -d --no-deps --no-build worker
+  log "DEPLOY_ENABLE_WORKER=true: Starting 'worker' container (--no-deps --no-build, profile=${WORKER_COMPOSE_PROFILE})..."
+  COMPOSE_PROFILES="${WORKER_COMPOSE_PROFILE}" "${COMPOSE_WRAPPER}" up -d --no-deps --no-build worker
+  verify_worker_healthy "Worker (:4001/worker/health)" "${HEALTH_TIMEOUT_SEC}"
 else
   WORKER_RUNNING="$(docker_cmd inspect -f '{{.State.Running}}' smart_lms_worker 2>/dev/null || echo 'false')"
   if [[ "${WORKER_RUNNING}" == "true" ]]; then
     log "Stopping smart_lms_worker because DEPLOY_ENABLE_WORKER=false..."
-    "${COMPOSE_WRAPPER}" stop worker >/dev/null 2>&1 || true
+    COMPOSE_PROFILES="${WORKER_COMPOSE_PROFILE}" "${COMPOSE_WRAPPER}" stop worker >/dev/null 2>&1 || docker_cmd stop smart_lms_worker >/dev/null 2>&1 || true
+  fi
+  WORKER_STILL_RUNNING="$(docker_cmd inspect -f '{{.State.Running}}' smart_lms_worker 2>/dev/null || echo 'false')"
+  if [[ "${WORKER_STILL_RUNNING}" == "true" ]]; then
+    die "smart_lms_worker is still running despite DEPLOY_ENABLE_WORKER=false."
   fi
   log "Verified BullMQ Auto-Grader 'worker' remains stopped (DEPLOY_ENABLE_WORKER=false)."
 fi
@@ -1359,6 +1549,7 @@ rm -rf "${PERSISTED_STAGE_DIR}" 2>/dev/null || true
 
 NEW_API_ID="$(docker_cmd inspect -f '{{.Image}}' smart_lms_api 2>/dev/null || echo '')"
 NEW_WEB_ID="$(docker_cmd inspect -f '{{.Image}}' smart_lms_web 2>/dev/null || echo '')"
+NEW_WORKER_ID="$(docker_cmd inspect -f '{{.Image}}' smart_lms_worker 2>/dev/null || echo '')"
 
 if [[ -n "${NEW_API_ID}" && "${NEW_API_ID}" == "${PREV_API_ID}" && -n "${PREEXISTING_RB_API_ID}" ]]; then
   log "Idempotent API image detected (NEW_API_ID == PREV_API_ID); restoring prior :n-2 rollback image into ${ROLLBACK_API_REF}."
@@ -1368,10 +1559,15 @@ if [[ -n "${NEW_WEB_ID}" && "${NEW_WEB_ID}" == "${PREV_WEB_ID}" && -n "${PREEXIS
   log "Idempotent Web image detected (NEW_WEB_ID == PREV_WEB_ID); restoring prior :n-2 rollback image into ${ROLLBACK_WEB_REF}."
   docker_cmd tag "${ROLLBACK_WEB_N2_REF}" "${ROLLBACK_WEB_REF}" >/dev/null 2>&1 || true
 fi
+if [[ -n "${NEW_WORKER_ID}" && "${NEW_WORKER_ID}" == "${PREV_WORKER_ID}" && -n "${PREEXISTING_RB_WORKER_ID}" ]]; then
+  log "Idempotent Worker image detected (NEW_WORKER_ID == PREV_WORKER_ID); restoring prior :n-2 rollback image into ${ROLLBACK_WORKER_REF}."
+  docker_cmd tag "${ROLLBACK_WORKER_N2_REF}" "${ROLLBACK_WORKER_REF}" >/dev/null 2>&1 || true
+fi
 
-log "Pruning dangling untagged Docker layers (preserving ${ROLLBACK_API_REF}, ${ROLLBACK_WEB_REF} & all volumes)..."
+log "Pruning dangling untagged Docker layers (preserving ${ROLLBACK_API_REF}, ${ROLLBACK_WEB_REF}, ${ROLLBACK_WORKER_REF} & all volumes)..."
 docker_cmd rmi "${ROLLBACK_API_N2_REF}" >/dev/null 2>&1 || true
 docker_cmd rmi "${ROLLBACK_WEB_N2_REF}" >/dev/null 2>&1 || true
+docker_cmd rmi "${ROLLBACK_WORKER_N2_REF}" >/dev/null 2>&1 || true
 docker_cmd image prune -f >/dev/null 2>&1 || true
 
 log "Deployment of ${DEPLOY_COMMIT_SHA:0:8} succeeded (EFFECTIVE_IMAGE_STRATEGY=${EFFECTIVE_IMAGE_STRATEGY}, MIGRATION_APPLIED=${MIGRATION_APPLIED})!"

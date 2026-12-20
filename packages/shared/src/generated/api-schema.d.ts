@@ -2923,6 +2923,13 @@ export interface components {
              */
             mode: "FILE_UPLOAD" | "MEDIA_RECORD";
         };
+        ProvisionGiteaWorkspaceRequestDto: {
+            /**
+             * @description When true, mints or rotates a one-time scoped Gitea HTTPS Personal Access Token (write:repository, read:user) for git clone/push.
+             * @default false
+             */
+            issueGitToken: boolean;
+        };
         ProvisionGiteaWorkspaceResponseDto: {
             /** Format: uuid */
             submissionId: string;
@@ -2938,6 +2945,10 @@ export interface components {
             branch: string;
             /** @enum {string} */
             status: "DRAFT" | "PROVISIONED" | "SUBMITTED" | "LATE_SUBMITTED" | "GRADING" | "GRADED" | "APPEALED";
+            /** @example stu-2026001 */
+            giteaUsername: string;
+            /** @description One-time scoped Gitea HTTPS Personal Access Token (write:repository, read:user). Returned only when Gitea account is newly auto-created or when issueGitToken=true; never stored by Smart LMS. */
+            gitHttpToken?: Record<string, never> | null;
         };
         RubricScoreBreakdownItemDto: {
             /** Format: uuid */
@@ -2998,6 +3009,7 @@ export interface components {
             giteaRepoOwner?: Record<string, never> | null;
             giteaRepoName?: Record<string, never> | null;
             giteaCloneUrl?: Record<string, never> | null;
+            giteaUsername?: Record<string, never> | null;
             finalScore?: Record<string, never> | null;
             gradeRecord?: components["schemas"]["GradeRecordResponseDto"] | null;
             rubric?: components["schemas"]["RubricResponseDto"] | null;
@@ -3020,6 +3032,7 @@ export interface components {
             /** Format: date-time */
             effectiveDueDate?: Record<string, never> | null;
             giteaCloneUrl?: Record<string, never> | null;
+            giteaUsername?: Record<string, never> | null;
             finalScore?: Record<string, never> | null;
         };
         GiteaWebhookPushDocDto: {
@@ -5295,7 +5308,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ProvisionGiteaWorkspaceRequestDto"];
+            };
+        };
         responses: {
             201: {
                 headers: {

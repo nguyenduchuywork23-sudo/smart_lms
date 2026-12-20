@@ -22,6 +22,7 @@ import {
   QUEUE_NAMES,
 } from '../queues.constants';
 import {
+  buildStudentNodeSandboxArgs,
   runSandboxedCommand,
   withIsolatedSandboxDir,
 } from '../sandbox/sandbox-exec.util';
@@ -78,13 +79,114 @@ export async function applyTeacherTestOverlay(
   return writtenRelativePaths;
 }
 
+const ALLOWED_JS_TEST_EXTENSION = /\.(?:c|m)?js$/i;
+const SHELL_METACHAR_PATTERN = /[;&|`$<>\0\r\n]/;
+
+async function validateWorkspaceJsEntrypoint(
+  workDir: string,
+  candidateRelPath: string,
+): Promise<string | null> {
+  const trimmed = candidateRelPath.trim().replace(/\\/g, '/');
+  if (
+    !trimmed ||
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('-') ||
+    /^[a-zA-Z]:/.test(trimmed) ||
+    SHELL_METACHAR_PATTERN.test(trimmed) ||
+    !ALLOWED_JS_TEST_EXTENSION.test(trimmed)
+  ) {
+    return null;
+  }
+
+  const segments = trimmed.split('/');
+  if (
+    segments.some(
+      (seg) => seg.length === 0 || seg === '.' || seg === '..' || seg === '.git',
+    )
+  ) {
+    return null;
+  }
+
+  const resolvedRoot = path.resolve(workDir);
+  const rootWithSep = resolvedRoot.endsWith(path.sep)
+    ? resolvedRoot
+    : `${resolvedRoot}${path.sep}`;
+  const candidateAbs = path.resolve(resolvedRoot, trimmed);
+  if (!candidateAbs.startsWith(rootWithSep)) {
+    return null;
+  }
+
+  try {
+    const stat = await fs.lstat(candidateAbs);
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      return null;
+    }
+    const [realRoot, realCandidate] = await Promise.all([
+      fs.realpath(resolvedRoot),
+      fs.realpath(candidateAbs),
+    ]);
+    const realRootWithSep = realRoot.endsWith(path.sep)
+      ? realRoot
+      : `${realRoot}${path.sep}`;
+    if (!realCandidate.startsWith(realRootWithSep)) {
+      return null;
+    }
+    return trimmed;
+  } catch {
+    return null;
+  }
+}
+
+async function parseSafeNodeExecutionTokens(
+  workDir: string,
+  tokens: readonly string[],
+): Promise<string[] | null> {
+  if (tokens.length === 0) {
+    return null;
+  }
+  const safeFlags: string[] = [];
+  const validatedScripts: string[] = [];
+
+  for (const rawTok of tokens) {
+    const tok = rawTok.trim();
+    if (!tok || SHELL_METACHAR_PATTERN.test(tok)) {
+      return null;
+    }
+    if (tok.startsWith('-')) {
+      if (tok === '--test') {
+        safeFlags.push('--test');
+        continue;
+      }
+      // Reject all other CLI flags (-e, --eval, -r, --require, --import, --allow-*, --permission, --inspect, etc.)
+      return null;
+    }
+    const validated = await validateWorkspaceJsEntrypoint(workDir, tok);
+    if (!validated) {
+      return null;
+    }
+    validatedScripts.push(validated);
+  }
+
+  if (validatedScripts.length === 0) {
+    return null;
+  }
+
+  return [...safeFlags, ...validatedScripts];
+}
+
 /**
- * Resolves the sandboxed test command (`shell: false`), mapping `node` to `process.execPath`
- * and resolving simple `npm test` -> `node <script>` scripts from `package.json` cleanly across OSes.
+ * Resolves the sandboxed student test command (`shell: false`), strictly enforcing:
+ *  1. NEVER spawns `npm`, `sh`, `bash`, or non-Node binaries — ALWAYS executes `process.execPath` (`node`)
+ *     wrapped in `buildStudentNodeSandboxArgs` (`--max-old-space-size=128`, `--permission`, `--require <preload>`).
+ *  2. Teacher-overlay priority: when `overlaidRelativePaths` includes a `.js`/`.mjs`/`.cjs` test file
+ *     (or a read-only `0o444` overlaid default `test.js`/`test.mjs`/`test.cjs` exists in `workDir`)
+ *     and `configuredCommand` is omitted or `['npm', 'test']`, ALWAYS runs the teacher's test file directly,
+ *     completely ignoring student `package.json` `scripts.test`!
  */
 export async function resolveSandboxTestCommand(
   workDir: string,
   configuredCommand?: readonly string[],
+  overlaidRelativePaths: readonly string[] = [],
 ): Promise<{ readonly binary: string; readonly args: string[] }> {
   const cmdParts =
     configuredCommand && configuredCommand.length > 0 ? [...configuredCommand] : ['npm', 'test'];
@@ -92,50 +194,108 @@ export async function resolveSandboxTestCommand(
   const [rawBin, ...rawArgs] = cmdParts;
 
   if (rawBin === 'node') {
+    const parsedNodeArgs = await parseSafeNodeExecutionTokens(workDir, rawArgs);
+    if (!parsedNodeArgs) {
+      throw new Error(
+        'Invalid or disallowed Node.js test command arguments: expected relative .js/.mjs/.cjs file inside workspace without unsafe flags',
+      );
+    }
     return {
       binary: process.execPath,
-      args: rawArgs,
+      args: buildStudentNodeSandboxArgs(workDir, parsedNodeArgs),
     };
   }
 
-  if (rawBin === 'npm' && rawArgs.length === 1 && rawArgs[0] === 'test') {
+  const isDefaultNpmTest = rawBin === 'npm' && rawArgs.length === 1 && rawArgs[0] === 'test';
+  if (!isDefaultNpmTest) {
+    throw new Error(
+      `Unsupported or disallowed autograder binary '${rawBin}': only Node.js (.js/.mjs/.cjs) test entrypoints are permitted inside sandbox`,
+    );
+  }
+
+  // 1. Prioritize teacher-overlaid .js/.mjs/.cjs test files over student package.json scripts.test
+  const preferredDefaults = ['test.js', 'test.mjs', 'test.cjs'];
+  const normalizedOverlays = overlaidRelativePaths
+    .map((p) => p.trim().replace(/\\/g, '/'))
+    .filter((p) => ALLOWED_JS_TEST_EXTENSION.test(p));
+
+  const prioritizedOverlayCandidates = [
+    ...preferredDefaults.filter((d) =>
+      normalizedOverlays.some((o) => o.toLowerCase() === d),
+    ),
+    ...normalizedOverlays,
+  ];
+
+  for (const overlayCandidate of prioritizedOverlayCandidates) {
+    const validatedOverlay = await validateWorkspaceJsEntrypoint(workDir, overlayCandidate);
+    if (validatedOverlay) {
+      return {
+        binary: process.execPath,
+        args: buildStudentNodeSandboxArgs(workDir, [validatedOverlay]),
+      };
+    }
+  }
+
+  // Defense-in-depth when caller applied applyTeacherTestOverlay (mode 0o444) without passing overlaidRelativePaths
+  for (const defaultTestFile of preferredDefaults) {
     try {
-      const pkgRaw = await fs.readFile(path.join(workDir, 'package.json'), 'utf8');
+      const st = await fs.lstat(path.join(workDir, defaultTestFile));
+      if (!st.isSymbolicLink() && st.isFile() && (st.mode & 0o200) === 0) {
+        const validatedReadOnly = await validateWorkspaceJsEntrypoint(workDir, defaultTestFile);
+        if (validatedReadOnly) {
+          return {
+            binary: process.execPath,
+            args: buildStudentNodeSandboxArgs(workDir, [validatedReadOnly]),
+          };
+        }
+      }
+    } catch {
+      // File not present
+    }
+  }
+
+  // 2. Fallback to validated `node <relative-script.js>` in package.json scripts.test when no teacher JS overlay exists
+  try {
+    const pkgPath = path.join(workDir, 'package.json');
+    const pkgStat = await fs.lstat(pkgPath);
+    if (!pkgStat.isSymbolicLink() && pkgStat.isFile()) {
+      const pkgRaw = await fs.readFile(pkgPath, 'utf8');
       const pkg = JSON.parse(pkgRaw) as { scripts?: Record<string, unknown> };
       const testScript =
         typeof pkg.scripts?.test === 'string' ? pkg.scripts.test.trim() : '';
-      if (testScript.startsWith('node ')) {
+      if (testScript.startsWith('node ') && !SHELL_METACHAR_PATTERN.test(testScript)) {
         const scriptParts = testScript
           .slice(5)
           .trim()
           .split(/\s+/)
           .filter(Boolean);
-        if (scriptParts.length > 0 && !scriptParts.some((p) => /[;&|`$<>]/.test(p))) {
+        const parsedPkgArgs = await parseSafeNodeExecutionTokens(workDir, scriptParts);
+        if (parsedPkgArgs) {
           return {
             binary: process.execPath,
-            args: scriptParts,
+            args: buildStudentNodeSandboxArgs(workDir, parsedPkgArgs),
           };
         }
       }
-    } catch {
-      // Fall back to test.js check or raw command
     }
+  } catch {
+    // Fall through to default test.js / test.mjs / test.cjs probe
+  }
 
-    try {
-      await fs.access(path.join(workDir, 'test.js'));
+  // 3. Fallback to standard test.js / test.mjs / test.cjs inside workspace
+  for (const defaultFile of preferredDefaults) {
+    const validatedDefault = await validateWorkspaceJsEntrypoint(workDir, defaultFile);
+    if (validatedDefault) {
       return {
         binary: process.execPath,
-        args: ['test.js'],
+        args: buildStudentNodeSandboxArgs(workDir, [validatedDefault]),
       };
-    } catch {
-      // Fall through to rawBin
     }
   }
 
-  return {
-    binary: rawBin,
-    args: rawArgs,
-  };
+  throw new Error(
+    'No valid Node.js test entrypoint (.js/.mjs/.cjs) found inside workspace for sandboxed execution',
+  );
 }
 
 @Processor(
@@ -276,7 +436,11 @@ export class GiteaAutogradeProcessor extends WorkerHost {
         // Overlay immutable teacher test files (prevents student tampering with test assertions)
         overlaidPaths = await applyTeacherTestOverlay(workDir, effectiveOverlayFiles);
 
-        const resolvedCmd = await resolveSandboxTestCommand(workDir, effectiveTestCommand);
+        const resolvedCmd = await resolveSandboxTestCommand(
+          workDir,
+          effectiveTestCommand,
+          overlaidPaths,
+        );
 
         return runSandboxedCommand({
           command: resolvedCmd.binary,

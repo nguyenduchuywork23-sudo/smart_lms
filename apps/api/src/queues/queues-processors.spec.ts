@@ -21,7 +21,11 @@ import {
   SubmissionIntegrityProcessor,
   verifyFileMagicBytes,
 } from './processors/submission-integrity.processor';
-import { ALL_QUEUE_NAMES, buildBullRedisConnectionOptions } from './queues.constants';
+import {
+  ALL_QUEUE_NAMES,
+  buildBullRedisConnectionOptions,
+  resolveQueueConcurrency,
+} from './queues.constants';
 import { QueuesProducerService } from './queues-producer.service';
 
 describe('BullMQ Queue Infrastructure & Processors', () => {
@@ -43,6 +47,28 @@ describe('BullMQ Queue Infrastructure & Processors', () => {
       if (prevDb !== undefined) {
         process.env.REDIS_QUEUE_DB = prevDb;
       }
+
+      // Verify t3.small-safe concurrency defaults and env overrides
+      expect(resolveQueueConcurrency({})).toEqual({
+        'gitea-autograde': 1,
+        'submission-integrity': 2,
+        'curriculum-unlock': 2,
+        'telemetry-rollup': 1,
+        'academic-workflows': 1,
+      });
+      expect(
+        resolveQueueConcurrency({
+          WORKER_CONCURRENCY: '1',
+          WORKER_CONCURRENCY_INTEGRITY: '4',
+          WORKER_CONCURRENCY_AUTOGRADE: '2',
+        }),
+      ).toEqual({
+        'gitea-autograde': 2,
+        'submission-integrity': 4,
+        'curriculum-unlock': 1,
+        'telemetry-rollup': 1,
+        'academic-workflows': 1,
+      });
     });
 
     it('QueuesProducerService inspects metrics, retries failed jobs, and throws 404 on unknown queue', async () => {

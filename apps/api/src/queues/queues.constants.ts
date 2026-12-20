@@ -11,13 +11,59 @@ export const QUEUE_NAMES = LMS_QUEUE_NAMES;
 export const ALL_QUEUE_NAMES: readonly LmsQueueName[] = LMS_ALL_QUEUE_NAMES;
 export type QueueName = LmsQueueName;
 
-export const QUEUE_CONCURRENCY: Readonly<Record<LmsQueueName, number>> = {
-  [LMS_QUEUE_NAMES.GITEA_AUTOGRADE]: 4,
-  [LMS_QUEUE_NAMES.SUBMISSION_INTEGRITY]: 8,
-  [LMS_QUEUE_NAMES.CURRICULUM_UNLOCK]: 10,
-  [LMS_QUEUE_NAMES.TELEMETRY_ROLLUP]: 2,
-  [LMS_QUEUE_NAMES.ACADEMIC_WORKFLOWS]: 4,
-};
+const MAX_QUEUE_CONCURRENCY = 32;
+
+function parsePositiveConcurrencyEnv(rawValue: string | undefined): number | undefined {
+  if (!rawValue) {
+    return undefined;
+  }
+  const trimmed = rawValue.trim();
+  if (!/^[1-9]\d*$/.test(trimmed)) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    return undefined;
+  }
+  return Math.min(parsed, MAX_QUEUE_CONCURRENCY);
+}
+
+/**
+ * Resolves `t3.small`-safe BullMQ worker concurrencies, supporting global
+ * `WORKER_CONCURRENCY` and per-queue `WORKER_CONCURRENCY_*` overrides.
+ * Defaults when unset: `GITEA_AUTOGRADE: 1`, `SUBMISSION_INTEGRITY: 2`,
+ * `CURRICULUM_UNLOCK: 2`, `TELEMETRY_ROLLUP: 1`, `ACADEMIC_WORKFLOWS: 1`.
+ */
+export function resolveQueueConcurrency(
+  env: NodeJS.ProcessEnv = process.env,
+): Readonly<Record<LmsQueueName, number>> {
+  const globalOverride = parsePositiveConcurrencyEnv(env.WORKER_CONCURRENCY);
+  return {
+    [LMS_QUEUE_NAMES.GITEA_AUTOGRADE]:
+      parsePositiveConcurrencyEnv(env.WORKER_CONCURRENCY_AUTOGRADE) ??
+      globalOverride ??
+      1,
+    [LMS_QUEUE_NAMES.SUBMISSION_INTEGRITY]:
+      parsePositiveConcurrencyEnv(env.WORKER_CONCURRENCY_INTEGRITY) ??
+      globalOverride ??
+      2,
+    [LMS_QUEUE_NAMES.CURRICULUM_UNLOCK]:
+      parsePositiveConcurrencyEnv(env.WORKER_CONCURRENCY_UNLOCK) ??
+      globalOverride ??
+      2,
+    [LMS_QUEUE_NAMES.TELEMETRY_ROLLUP]:
+      parsePositiveConcurrencyEnv(env.WORKER_CONCURRENCY_TELEMETRY) ??
+      globalOverride ??
+      1,
+    [LMS_QUEUE_NAMES.ACADEMIC_WORKFLOWS]:
+      parsePositiveConcurrencyEnv(env.WORKER_CONCURRENCY_WORKFLOWS) ??
+      globalOverride ??
+      1,
+  };
+}
+
+export const QUEUE_CONCURRENCY: Readonly<Record<LmsQueueName, number>> =
+  resolveQueueConcurrency(process.env);
 
 export const QUEUE_DEFAULT_JOB_OPTIONS: Readonly<Record<LmsQueueName, JobsOptions>> = {
   [LMS_QUEUE_NAMES.GITEA_AUTOGRADE]: {

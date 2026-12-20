@@ -1,4 +1,5 @@
 import { spawn } from 'child_process';
+import * as fsSync from 'fs';
 import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
@@ -39,6 +40,94 @@ const SENSITIVE_ENV_NAME_PATTERN =
 const DEFAULT_POSIX_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 256 * 1024; // 256 KiB cap per stream
+export const STUDENT_SANDBOX_MAX_OLD_SPACE_MB = 128;
+
+function tryRealpathVariantsSync(targetPath: string): string[] {
+  const variants = new Set<string>([path.resolve(targetPath)]);
+  try {
+    variants.add(fsSync.realpathSync(targetPath));
+  } catch {
+    // Path may not exist yet
+  }
+  try {
+    if (typeof fsSync.realpathSync.native === 'function') {
+      variants.add(fsSync.realpathSync.native(targetPath));
+    }
+  } catch {
+    // Ignore native realpath errors
+  }
+  return Array.from(variants);
+}
+
+/**
+ * Resolves the compiled (`dist/.../sandbox-preload.js`) or CJS (`src/.../sandbox-preload.cjs`)
+ * preload network/signal shield script executed via `--require` before student code.
+ */
+export function resolveSandboxPreloadPath(): string {
+  const candidates = [
+    path.join(__dirname, 'sandbox-preload.js'),
+    path.join(__dirname, 'sandbox-preload.cjs'),
+    path.resolve(__dirname, '../../../dist/queues/sandbox/sandbox-preload.js'),
+  ];
+  for (const candidate of candidates) {
+    if (fsSync.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(
+    'Smart LMS sandbox preload shield (sandbox-preload.js / sandbox-preload.cjs) not found',
+  );
+}
+
+/**
+ * Returns the active Node.js 22 native permission model CLI flag (`--permission` or `--experimental-permission`).
+ */
+export function resolveNodePermissionFlag(): string {
+  return process.allowedNodeEnvironmentFlags.has('--permission')
+    ? '--permission'
+    : '--experimental-permission';
+}
+
+/**
+ * Wraps student Node.js execution arguments with:
+ *  1. `--max-old-space-size=128` V8 heap limit
+ *  2. Node.js 22 native Permission Model (`--permission`) restricting filesystem reads/writes
+ *     strictly to the ephemeral `workDir` (plus read-only access to the single preload shield file),
+ *     implicitly blocking `child_process`, `worker_threads`, native addons, WASI, `/proc/1/environ`,
+ *     `/gitea-bootstrap`, and `/app/apps/api`
+ *  3. `--require <sandbox-preload>` disabling all network/DNS/socket APIs and protecting `process.kill`
+ */
+export function buildStudentNodeSandboxArgs(
+  workDir: string,
+  scriptArgs: readonly string[],
+  maxOldSpaceMb: number = STUDENT_SANDBOX_MAX_OLD_SPACE_MB,
+): string[] {
+  if (!workDir || workDir.trim().length === 0) {
+    throw new Error('workDir must be a non-empty path for student Node sandbox');
+  }
+  const safeHeapMb =
+    Number.isInteger(maxOldSpaceMb) && maxOldSpaceMb >= 32 && maxOldSpaceMb <= 512
+      ? maxOldSpaceMb
+      : STUDENT_SANDBOX_MAX_OLD_SPACE_MB;
+
+  const workDirVariants = tryRealpathVariantsSync(workDir);
+  const preloadPath = resolveSandboxPreloadPath();
+  const preloadVariants = tryRealpathVariantsSync(preloadPath);
+  const effectivePreload = preloadVariants[preloadVariants.length - 1] ?? preloadPath;
+
+  const allowReadPaths = Array.from(new Set<string>([...workDirVariants, ...preloadVariants]));
+  const allowWritePaths = Array.from(new Set<string>(workDirVariants));
+
+  return [
+    `--max-old-space-size=${safeHeapMb}`,
+    resolveNodePermissionFlag(),
+    ...allowReadPaths.map((p) => `--allow-fs-read=${p}`),
+    ...allowWritePaths.map((p) => `--allow-fs-write=${p}`),
+    '--require',
+    effectivePreload,
+    ...scriptArgs,
+  ];
+}
 
 export interface SandboxExecOptions {
   readonly command: string;
@@ -269,13 +358,31 @@ export async function runSandboxedCommand(
       let timedOut = false;
       let forceReapTimer: NodeJS.Timeout | undefined;
 
+      const usePosixProcessGroup = process.platform !== 'win32';
+
       const child = spawn(options.command, [...(options.args ?? [])], {
         cwd: workDir,
         env: sanitizedEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
         shell: false,
+        detached: usePosixProcessGroup,
         windowsHide: true,
       });
+
+      const reapChildProcessGroup = (): void => {
+        if (usePosixProcessGroup && typeof child.pid === 'number' && child.pid > 1) {
+          try {
+            process.kill(-child.pid, 'SIGKILL');
+          } catch {
+            // Process group may have already exited
+          }
+        }
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Child may have already exited
+        }
+      };
 
       const finish = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
         if (settled) {
@@ -286,17 +393,21 @@ export async function runSandboxedCommand(
         if (forceReapTimer) {
           clearTimeout(forceReapTimer);
         }
+        if (usePosixProcessGroup && typeof child.pid === 'number' && child.pid > 1) {
+          try {
+            process.kill(-child.pid, 'SIGKILL');
+          } catch {
+            // Ensure no backgrounded process-group members survive
+          }
+        }
         resolve({ exitCode, signal, timedOut });
       };
 
       const timeoutTimer = setTimeout(() => {
         timedOut = true;
-        try {
-          child.kill('SIGKILL');
-        } catch {
-          // Process may have already exited
-        }
+        reapChildProcessGroup();
         forceReapTimer = setTimeout(() => {
+          reapChildProcessGroup();
           child.stdout?.destroy();
           child.stderr?.destroy();
           finish(null, 'SIGKILL');
@@ -322,6 +433,7 @@ export async function runSandboxedCommand(
         if (forceReapTimer) {
           clearTimeout(forceReapTimer);
         }
+        reapChildProcessGroup();
         reject(err);
       });
 

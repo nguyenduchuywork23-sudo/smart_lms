@@ -27,6 +27,21 @@
       "description": "Optional immutable OCI sha256 digest for ghcr.io/nguyenduchuywork23-sudo/smart_lms/web when ImageStrategy=ghcr.",
       "default": "",
       "allowedPattern": "^(|sha256:[0-9a-f]{64})$"
+    },
+    "EnableWorker": {
+      "type": "String",
+      "description": "Controls BullMQ Auto-Grader worker container on EC2 ('false' = default stopped, 'true' = build/pull, start & health-check smart_lms_worker).",
+      "default": "false",
+      "allowedValues": [
+        "false",
+        "true"
+      ]
+    },
+    "WorkerImageDigest": {
+      "type": "String",
+      "description": "Optional immutable OCI sha256 digest for ghcr.io/nguyenduchuywork23-sudo/smart_lms/worker when ImageStrategy=ghcr and EnableWorker=true.",
+      "default": "",
+      "allowedPattern": "^(|sha256:[0-9a-f]{64})$"
     }
   },
   "mainSteps": [
@@ -43,11 +58,15 @@
           "IMAGE_STRATEGY='{{ImageStrategy}}'",
           "API_IMAGE_DIGEST='{{ApiImageDigest}}'",
           "WEB_IMAGE_DIGEST='{{WebImageDigest}}'",
+          "ENABLE_WORKER='{{EnableWorker}}'",
+          "WORKER_IMAGE_DIGEST='{{WorkerImageDigest}}'",
           "if [[ ! \"${COMMIT_SHA}\" =~ ^[0-9a-f]{40}$ ]]; then echo 'ERROR: Invalid CommitSha parameter' >&2; exit 1; fi",
           "if [[ \"${IMAGE_STRATEGY}\" != 'build' && \"${IMAGE_STRATEGY}\" != 'ghcr' ]]; then echo 'ERROR: Invalid ImageStrategy parameter' >&2; exit 1; fi",
           "if [[ -n \"${API_IMAGE_DIGEST}\" && ! \"${API_IMAGE_DIGEST}\" =~ ^sha256:[0-9a-f]{64}$ ]]; then echo 'ERROR: Invalid ApiImageDigest parameter' >&2; exit 1; fi",
           "if [[ -n \"${WEB_IMAGE_DIGEST}\" && ! \"${WEB_IMAGE_DIGEST}\" =~ ^sha256:[0-9a-f]{64}$ ]]; then echo 'ERROR: Invalid WebImageDigest parameter' >&2; exit 1; fi",
-          "exec runuser -u ubuntu -- env COMMIT_SHA=\"${COMMIT_SHA}\" IMAGE_STRATEGY=\"${IMAGE_STRATEGY}\" API_IMAGE_DIGEST=\"${API_IMAGE_DIGEST}\" WEB_IMAGE_DIGEST=\"${WEB_IMAGE_DIGEST}\" DEPLOY_ENABLE_WORKER='false' bash -c '",
+          "if [[ \"${ENABLE_WORKER}\" != 'false' && \"${ENABLE_WORKER}\" != 'true' ]]; then echo 'ERROR: Invalid EnableWorker parameter' >&2; exit 1; fi",
+          "if [[ -n \"${WORKER_IMAGE_DIGEST}\" && ! \"${WORKER_IMAGE_DIGEST}\" =~ ^sha256:[0-9a-f]{64}$ ]]; then echo 'ERROR: Invalid WorkerImageDigest parameter' >&2; exit 1; fi",
+          "exec runuser -u ubuntu -- env COMMIT_SHA=\"${COMMIT_SHA}\" IMAGE_STRATEGY=\"${IMAGE_STRATEGY}\" API_IMAGE_DIGEST=\"${API_IMAGE_DIGEST}\" WEB_IMAGE_DIGEST=\"${WEB_IMAGE_DIGEST}\" WORKER_IMAGE_DIGEST=\"${WORKER_IMAGE_DIGEST}\" DEPLOY_ENABLE_WORKER=\"${ENABLE_WORKER}\" bash -c '",
           "  set -Eeuo pipefail",
           "  set +x",
           "  umask 077",

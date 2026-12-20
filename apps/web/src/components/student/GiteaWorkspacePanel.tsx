@@ -1,7 +1,7 @@
 'use client';
 
 import * as React from 'react';
-import { Copy, GitBranch, RefreshCw, Terminal } from 'lucide-react';
+import { Copy, GitBranch, KeyRound, RefreshCw, Terminal } from 'lucide-react';
 import type { ApiSchemas } from '@smart-lms/shared/generated';
 import { apiClientRequest } from '@/lib/api-client';
 import { toNullableNumber, toNullableString } from '@/lib/curriculum-helpers';
@@ -17,6 +17,10 @@ export interface GiteaWorkspacePanelProps {
   onWorkspaceRefresh: () => Promise<void>;
 }
 
+// Ephemeral in-memory map (never persisted to localStorage/sessionStorage) so one-time
+// tokens survive parent workspace refresh remounts within the current SPA view until dismissed.
+const ephemeralOneTimeGitTokensByAssignment = new Map<string, string>();
+
 export function GiteaWorkspacePanel({
   sectionId,
   assignment,
@@ -25,9 +29,17 @@ export function GiteaWorkspacePanel({
 }: GiteaWorkspacePanelProps): React.ReactElement {
   const { pushToast } = useToast();
   const [isProvisioning, setIsProvisioning] = React.useState<boolean>(false);
+  const [isIssuingToken, setIsIssuingToken] = React.useState<boolean>(false);
   const [isRefreshing, setIsRefreshing] = React.useState<boolean>(false);
   const [provisionedInfo, setProvisionedInfo] =
     React.useState<ApiSchemas['ProvisionGiteaWorkspaceResponseDto'] | null>(null);
+  const [oneTimeGitToken, setOneTimeGitToken] = React.useState<string | null>(
+    () => ephemeralOneTimeGitTokensByAssignment.get(assignment.id) ?? null,
+  );
+
+  React.useEffect(() => {
+    setOneTimeGitToken(ephemeralOneTimeGitTokensByAssignment.get(assignment.id) ?? null);
+  }, [assignment.id]);
 
   const cloneUrl =
     provisionedInfo?.cloneUrl ?? toNullableString(workspace?.giteaCloneUrl);
@@ -35,29 +47,56 @@ export function GiteaWorkspacePanel({
     provisionedInfo?.repoOwner ?? toNullableString(workspace?.giteaRepoOwner);
   const repoName =
     provisionedInfo?.repoName ?? toNullableString(workspace?.giteaRepoName);
+  const giteaUsername =
+    provisionedInfo?.giteaUsername ?? toNullableString(workspace?.giteaUsername);
 
-  const handleProvision = async (): Promise<void> => {
-    setIsProvisioning(true);
+  const handleProvision = async (issueGitToken = false): Promise<void> => {
+    if (issueGitToken) {
+      setIsIssuingToken(true);
+    } else {
+      setIsProvisioning(true);
+    }
     try {
       const res = await apiClientRequest<ApiSchemas['ProvisionGiteaWorkspaceResponseDto']>(
         `/sections/${sectionId}/assignments/${assignment.id}/gitea/provision`,
         {
           method: 'POST',
-          body: {},
+          body: issueGitToken ? { issueGitToken: true } : {},
         },
       );
       setProvisionedInfo(res);
-      await onWorkspaceRefresh();
+      const mintedToken = toNullableString(res.gitHttpToken);
+      if (mintedToken) {
+        ephemeralOneTimeGitTokensByAssignment.set(assignment.id, mintedToken);
+        setOneTimeGitToken(mintedToken);
+      }
+      if (!issueGitToken) {
+        await onWorkspaceRefresh();
+      }
       pushToast({
-        title: 'Private Gitea Workspace Provisioned',
-        description: `${res.repoOwner}/${res.repoName} ready with HMAC push webhook.`,
+        title: issueGitToken
+          ? 'Scoped Git HTTPS Token Generated'
+          : 'Private Gitea Workspace Provisioned',
+        description: mintedToken
+          ? `Copy your one-time Git HTTPS token for ${res.giteaUsername} now.`
+          : `${res.repoOwner}/${res.repoName} ready with HMAC push webhook.`,
         variant: 'success',
       });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Unable to provision Gitea repository';
-      pushToast({ title: 'Provision Failed', description: msg, variant: 'destructive' });
+      const msg =
+        err instanceof Error
+          ? err.message
+          : issueGitToken
+            ? 'Unable to generate Git HTTPS token'
+            : 'Unable to provision Gitea repository';
+      pushToast({
+        title: issueGitToken ? 'Token Generation Failed' : 'Provision Failed',
+        description: msg,
+        variant: 'destructive',
+      });
     } finally {
       setIsProvisioning(false);
+      setIsIssuingToken(false);
     }
   };
 
@@ -91,7 +130,9 @@ export function GiteaWorkspacePanel({
             type="button"
             disabled={isProvisioning}
             data-testid="provision-gitea-workspace-btn"
-            onClick={handleProvision}
+            onClick={() => {
+              void handleProvision(false);
+            }}
           >
             <GitBranch className="mr-1.5 h-4 w-4" />
             {isProvisioning ? 'Provisioning Repository…' : 'Provision Git Workspace'}
@@ -100,24 +141,48 @@ export function GiteaWorkspacePanel({
       ) : (
         <div className="rounded-xl border bg-slate-950 p-4 text-slate-100 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <GitBranch className="h-4 w-4 text-emerald-400" />
               <span className="text-sm font-semibold">
                 {repoOwner}/{repoName}
               </span>
               <Badge variant="success">PROVISIONED</Badge>
+              {giteaUsername && (
+                <span
+                  data-testid="gitea-username-badge"
+                  className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-200"
+                >
+                  Git user: {giteaUsername}
+                </span>
+              )}
             </div>
-            <Button
-              type="button"
-              size="sm"
-              variant="secondary"
-              disabled={isRefreshing}
-              data-testid="refresh-gitea-status-btn"
-              onClick={handleRefresh}
-            >
-              <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
-              {isRefreshing ? 'Refreshing…' : 'Refresh Auto-Grader'}
-            </Button>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={isIssuingToken}
+                data-testid="generate-gitea-http-token-btn"
+                className="border-slate-700 bg-slate-900 text-slate-100 hover:bg-slate-800 hover:text-white"
+                onClick={() => {
+                  void handleProvision(true);
+                }}
+              >
+                <KeyRound className="mr-1.5 h-3.5 w-3.5" />
+                {isIssuingToken ? 'Generating Token…' : 'Generate Git HTTPS Token'}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                disabled={isRefreshing}
+                data-testid="refresh-gitea-status-btn"
+                onClick={handleRefresh}
+              >
+                <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+                {isRefreshing ? 'Refreshing…' : 'Refresh Auto-Grader'}
+              </Button>
+            </div>
           </div>
 
           <div className="flex items-center justify-between gap-2 rounded-lg bg-slate-900 px-3 py-2 font-mono text-xs">
@@ -137,6 +202,54 @@ export function GiteaWorkspacePanel({
               <Copy className="h-3.5 w-3.5" />
             </Button>
           </div>
+
+          {oneTimeGitToken && (
+            <div
+              data-testid="gitea-http-token-banner"
+              className="rounded-lg border border-amber-500/40 bg-amber-950/50 p-3 space-y-2 text-xs text-amber-100"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-amber-200">
+                  One-Time Git HTTPS Credentials (not stored — copy now)
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-6 px-2 text-[11px] text-amber-200 hover:text-white"
+                  onClick={() => {
+                    ephemeralOneTimeGitTokensByAssignment.delete(assignment.id);
+                    setOneTimeGitToken(null);
+                  }}
+                >
+                  Dismiss
+                </Button>
+              </div>
+              <div className="grid gap-1.5 font-mono text-[11px]">
+                <div>
+                  Username: <strong className="text-white">{giteaUsername ?? 'student'}</strong>
+                </div>
+                <div className="flex items-center justify-between gap-2 rounded bg-slate-900/90 px-2.5 py-1.5">
+                  <span className="truncate" data-testid="gitea-http-token-value">
+                    {oneTimeGitToken}
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 px-2 text-amber-200 hover:text-white"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(oneTimeGitToken);
+                      pushToast({ title: 'Git HTTPS token copied', variant: 'success' });
+                    }}
+                  >
+                    <Copy className="mr-1 h-3 w-3" />
+                    Copy Token
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
           <p className="text-[11px] text-slate-400">
             Every <code>git push</code> triggers an HMAC-SHA256 verified webhook and runs the
             sandboxed BullMQ test runner automatically.

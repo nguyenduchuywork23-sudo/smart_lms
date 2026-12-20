@@ -139,6 +139,9 @@ smartlms-rollback/web:previous=sha256:000022220000222200002222000022220000222200
 EOF
   echo "sha256:1111111111111111111111111111111111111111111111111111111111111111" > "${fx}/state/running_api_id"
   echo "sha256:2222222222222222222222222222222222222222222222222222222222222222" > "${fx}/state/running_web_id"
+  echo "" > "${fx}/state/running_worker_id"
+  echo "false" > "${fx}/state/worker_running"
+  echo '{"status":"ok"}' > "${fx}/state/worker_health_body"
   echo "200" > "${fx}/state/api_http_code"
   echo "200" > "${fx}/state/web_http_code"
   echo "smart_lms:4" > "${fx}/state/db_fingerprint"
@@ -181,14 +184,25 @@ case "\${subcmd}" in
       "{{.State.Running}}")
         case "\${target}" in
           smart_lms_postgres|smart_lms_redis|smart_lms_minio|smart_lms_gitea) echo "true" ;;
-          smart_lms_worker) echo "false" ;;
+          smart_lms_worker) cat "${fx}/state/worker_running" ;;
           *) echo "true" ;;
+        esac
+        ;;
+      "{{.State.Status}}")
+        case "\${target}" in
+          smart_lms_worker)
+            if [[ "\$(cat "${fx}/state/worker_running")" == "true" ]]; then echo "running"; else echo "exited"; fi
+            ;;
+          *) echo "running" ;;
         esac
         ;;
       "{{.Config.Image}}")
         case "\${target}" in
           smart_lms_api) echo "smart_lms-api" ;;
           smart_lms_web) echo "smart_lms-web" ;;
+          smart_lms_worker)
+            if [[ -s "${fx}/state/running_worker_id" ]]; then echo "smart_lms-worker"; else echo ""; fi
+            ;;
           *) echo "" ;;
         esac
         ;;
@@ -196,10 +210,24 @@ case "\${subcmd}" in
         case "\${target}" in
           smart_lms_api) cat "${fx}/state/running_api_id" ;;
           smart_lms_web) cat "${fx}/state/running_web_id" ;;
+          smart_lms_worker) cat "${fx}/state/running_worker_id" ;;
           *) echo "" ;;
         esac
         ;;
     esac
+    ;;
+  exec)
+    if [[ "\$*" == *"smart_lms_worker"* && "\$*" == *"4001/worker/health"* ]]; then
+      cat "${fx}/state/worker_health_body"
+      exit 0
+    fi
+    exit 0
+    ;;
+  stop)
+    if [[ "\${1:-}" == "smart_lms_worker" ]]; then
+      echo "false" > "${fx}/state/worker_running"
+    fi
+    exit 0
     ;;
   pull)
     ref="\$1"
@@ -355,6 +383,9 @@ case "\${cmd}" in
         exit 1
       fi
       set_img "smart_lms-web" "sha256:bbbb999999999999999999999999999999999999999999999999999999999999"
+    elif [[ "\${last_arg}" == "worker" ]]; then
+      echo "worker_build_profile=\${COMPOSE_PROFILES:-}" >> "${fx}/state/compose_calls.log"
+      set_img "smart_lms-worker" "sha256:dddd999999999999999999999999999999999999999999999999999999999999"
     fi
     ;;
   run)
@@ -392,9 +423,22 @@ case "\${cmd}" in
       else
         echo "200" > "${fx}/state/web_http_code"
       fi
+    elif [[ "\${last_arg}" == "worker" ]]; then
+      echo "worker_up_profile=\${COMPOSE_PROFILES:-}" >> "${fx}/state/compose_calls.log"
+      cur_worker="\$(lookup_img "smart_lms-worker")"
+      echo "\${cur_worker}" > "${fx}/state/running_worker_id"
+      echo "true" > "${fx}/state/worker_running"
+      if [[ "\${FAIL_NEW_WORKER_HEALTH:-0}" == "1" && "\${cur_worker}" == "sha256:dddd999999999999999999999999999999999999999999999999999999999999" ]]; then
+        echo '{"status":"degraded"}' > "${fx}/state/worker_health_body"
+      else
+        echo '{"status":"ok"}' > "${fx}/state/worker_health_body"
+      fi
     fi
     ;;
   stop)
+    if [[ "\${!#}" == "worker" ]]; then
+      echo "false" > "${fx}/state/worker_running"
+    fi
     exit 0
     ;;
   ps)
@@ -661,7 +705,10 @@ const assert = require('node:assert/strict');
 const doc = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 assert.equal(doc.schemaVersion, '2.2', 'SSM document must use schemaVersion 2.2');
 const params = doc.parameters;
-assert.deepEqual(Object.keys(params).sort(), ['ApiImageDigest', 'CommitSha', 'ImageStrategy', 'WebImageDigest']);
+assert.deepEqual(
+  Object.keys(params).sort(),
+  ['ApiImageDigest', 'CommitSha', 'EnableWorker', 'ImageStrategy', 'WebImageDigest', 'WorkerImageDigest'],
+);
 
 const shaRe = new RegExp(params.CommitSha.allowedPattern);
 assert.equal(shaRe.test('0123456789abcdef0123456789abcdef01234567'), true);
@@ -670,11 +717,18 @@ assert.equal(shaRe.test('0123456; rm -rf /'), false);
 
 assert.deepEqual(params.ImageStrategy.allowedValues, ['build', 'ghcr']);
 assert.equal(params.ImageStrategy.default, 'build');
+assert.deepEqual(params.EnableWorker.allowedValues, ['false', 'true']);
+assert.equal(params.EnableWorker.default, 'false');
 
 const digestRe = new RegExp(params.ApiImageDigest.allowedPattern);
 assert.equal(digestRe.test(''), true);
 assert.equal(digestRe.test('sha256:' + 'a'.repeat(64)), true);
 assert.equal(digestRe.test('$(whoami)'), false);
+
+const workerDigestRe = new RegExp(params.WorkerImageDigest.allowedPattern);
+assert.equal(workerDigestRe.test(''), true);
+assert.equal(workerDigestRe.test('sha256:' + 'b'.repeat(64)), true);
+assert.equal(workerDigestRe.test('bad;cmd'), false);
 
 const cmds = doc.mainSteps[0].inputs.runCommand.join('\n');
 assert.equal(cmds.includes('runuser -u ubuntu --'), true, 'Must execute deployment as ubuntu via runuser');
@@ -1614,5 +1668,178 @@ fi
 assert_contains "${FX17}/17d_bad_json.out" "Fail-closed: invalid JSON payload" "Case 17d-2: logs fail-closed JSON validation error"
 echo "  -> Case 17 PASSED"
 
+# ==============================================================================
+# CASE 18: `DEPLOY_ENABLE_WORKER=false|true`, Worker Health Rollback & `inspect-worker-queues.sh`
+# ==============================================================================
+echo "=== [Case 18/18] DEPLOY_ENABLE_WORKER=false|true toggle, worker :4001/worker/health rollback & inspect-worker-queues.sh operator tool ==="
+INSPECT_QUEUES_SCRIPT="${REPO_ROOT}/docker/aws/inspect-worker-queues.sh"
+
+# 18a: Default DEPLOY_ENABLE_WORKER=false stops a running worker and verifies stopped state
+create_case_fixture "case18_worker_off"
+FX18A="${SUITES_TMP}/case18_worker_off"
+NEW18A="$(cat "${FX18A}/state/new_commit")"
+echo "true" > "${FX18A}/state/worker_running"
+echo "sha256:3333333333333333333333333333333333333333333333333333333333333333" > "${FX18A}/state/running_worker_id"
+printf 'smart_lms-worker=sha256:3333333333333333333333333333333333333333333333333333333333333333\n' >> "${FX18A}/state/images.db"
+
+if ! run_deploy_in_fixture "${FX18A}" "${NEW18A}" DEPLOY_ENABLE_WORKER="false"; then
+  echo "[TEST FAIL] Case 18a: deploy with DEPLOY_ENABLE_WORKER=false failed!" >&2
+  cat "${FX18A}/state/deploy.out" >&2 || true
+  exit 1
+fi
+assert_eq "false" "$(cat "${FX18A}/state/worker_running")" "Case 18a: DEPLOY_ENABLE_WORKER=false stops smart_lms_worker"
+assert_contains "${FX18A}/state/deploy.out" "Verified BullMQ Auto-Grader 'worker' remains stopped" "Case 18a: verified worker stopped log"
+
+# 18b: DEPLOY_ENABLE_WORKER=true builds with COMPOSE_PROFILES=autograde-disabled, starts worker, and verifies :4001/worker/health
+create_case_fixture "case18_worker_on"
+FX18B="${SUITES_TMP}/case18_worker_on"
+NEW18B="$(cat "${FX18B}/state/new_commit")"
+
+if ! run_deploy_in_fixture "${FX18B}" "${NEW18B}" DEPLOY_ENABLE_WORKER="true"; then
+  echo "[TEST FAIL] Case 18b: deploy with DEPLOY_ENABLE_WORKER=true failed!" >&2
+  cat "${FX18B}/state/deploy.out" >&2 || true
+  exit 1
+fi
+assert_eq "true" "$(cat "${FX18B}/state/worker_running")" "Case 18b: DEPLOY_ENABLE_WORKER=true starts smart_lms_worker"
+assert_eq "sha256:dddd999999999999999999999999999999999999999999999999999999999999" "$(cat "${FX18B}/state/running_worker_id")" "Case 18b: running worker image updated"
+assert_contains "${FX18B}/state/compose_calls.log" "worker_build_profile=autograde-disabled" "Case 18b: passes COMPOSE_PROFILES=autograde-disabled during worker build"
+assert_contains "${FX18B}/state/compose_calls.log" "worker_up_profile=autograde-disabled" "Case 18b: passes COMPOSE_PROFILES=autograde-disabled during worker up"
+assert_contains "${FX18B}/state/deploy.out" "Healthcheck OK: Worker (:4001/worker/health)" "Case 18b: verified :4001/worker/health"
+
+# 18c: DEPLOY_ENABLE_WORKER=true when new worker fails :4001/worker/health -> rolls back PREV_WORKER_ID & running worker cleanly
+create_case_fixture "case18_worker_rb"
+FX18C="${SUITES_TMP}/case18_worker_rb"
+PREV18C="$(cat "${FX18C}/state/prev_commit")"
+NEW18C="$(cat "${FX18C}/state/new_commit")"
+echo "true" > "${FX18C}/state/worker_running"
+echo "sha256:3333333333333333333333333333333333333333333333333333333333333333" > "${FX18C}/state/running_worker_id"
+printf 'smart_lms-worker=sha256:3333333333333333333333333333333333333333333333333333333333333333\n' >> "${FX18C}/state/images.db"
+printf 'smartlms-rollback/worker:previous=sha256:0000333300003333000033330000333300003333000033330000333300003333\n' >> "${FX18C}/state/images.db"
+
+if run_deploy_in_fixture "${FX18C}" "${NEW18C}" DEPLOY_ENABLE_WORKER="true" FAIL_NEW_WORKER_HEALTH="1"; then
+  echo "[TEST FAIL] Case 18c: expected deploy to fail when new worker healthcheck reports degraded!" >&2
+  exit 1
+fi
+assert_eq "${PREV18C}" "$(git -C "${FX18C}/app" rev-parse HEAD)" "Case 18c: HEAD rolled back to PREV_COMMIT"
+assert_eq "sha256:3333333333333333333333333333333333333333333333333333333333333333" "$(cat "${FX18C}/state/running_worker_id")" "Case 18c: running worker container restored to PREV_WORKER_ID"
+assert_contains "${FX18C}/state/images.db" "smartlms-rollback/worker:previous=sha256:0000333300003333000033330000333300003333000033330000333300003333" "Case 18c: worker:previous tag restored from :n-2"
+assert_contains "${FX18C}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 18c: verified rollback logged [ROLLBACK_VERIFIED_OK]"
+
+# 18d: Behavioural test of inspect-worker-queues.sh (--status, --pause-all, --resume-all, --drain-waiting --confirm)
+FX18D="${SUITES_TMP}/case18_queues"
+mkdir -p "${FX18D}/state" "${FX18D}/config" "${FX18D}/bin"
+REDIS_SECRET_18D="redis_canary_secret_$(date +%s)_$$"
+cat > "${FX18D}/config/production.env" <<EOF
+REDIS_PASSWORD=${REDIS_SECRET_18D}
+EOF
+chmod 600 "${FX18D}/config/production.env"
+
+cat > "${FX18D}/bin/mock-docker.sh" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "inspect" ]]; then
+  echo "exited"
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "${FX18D}/bin/mock-docker.sh"
+
+# Stateful Node-backed mock redis-cli inside compose.sh exec
+cat > "${FX18D}/mock-redis-eval.js" <<'NODE_REDIS'
+const fs = require('node:fs');
+const dbFile = process.argv[2];
+const script = process.argv[3];
+
+let state = { paused: {}, wait: { 'gitea-autograde': ['101', '102'], 'submission-integrity': ['201'] }, pausedList: {} };
+if (fs.existsSync(dbFile)) {
+  state = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
+}
+const queues = ['gitea-autograde', 'submission-integrity', 'curriculum-unlock', 'telemetry-rollup', 'academic-workflows'];
+
+if (script.includes('HSET') && script.includes('meta paused 1')) {
+  for (const q of queues) {
+    if (script.includes(`:${q}:`)) {
+      state.paused[q] = '1';
+      state.pausedList[q] = [...(state.wait[q] || []), ...(state.pausedList[q] || [])];
+      state.wait[q] = [];
+    }
+  }
+  fs.writeFileSync(dbFile, JSON.stringify(state));
+  process.exit(0);
+}
+if (script.includes('HDEL') && script.includes('meta paused')) {
+  for (const q of queues) {
+    if (script.includes(`:${q}:`)) {
+      delete state.paused[q];
+      state.wait[q] = [...(state.pausedList[q] || []), ...(state.wait[q] || [])];
+      state.pausedList[q] = [];
+    }
+  }
+  fs.writeFileSync(dbFile, JSON.stringify(state));
+  process.exit(0);
+}
+if (script.includes('removed=0')) {
+  let count = 0;
+  for (const q of queues) {
+    if (script.includes(`:${q}:`)) {
+      count += (state.wait[q] || []).length + (state.pausedList[q] || []).length;
+      state.wait[q] = [];
+      state.pausedList[q] = [];
+    }
+  }
+  fs.writeFileSync(dbFile, JSON.stringify(state));
+  process.stdout.write(String(count) + '\n');
+  process.exit(0);
+}
+for (const q of queues) {
+  if (script.includes(`:${q}:wait`)) {
+    const w = (state.wait[q] || []).length + (state.pausedList[q] || []).length;
+    const isP = state.paused[q] === '1' ? 'yes' : 'no';
+    const ts = w > 0 ? '1766000000000' : '';
+    process.stdout.write(`${isP}|${w}|0|0|0|5|1|${ts}\n`);
+    process.exit(0);
+  }
+}
+NODE_REDIS
+
+cat > "${FX18D}/config/compose.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+sh_script="\${!#}"
+node "$(to_node_path "${FX18D}/mock-redis-eval.js")" "$(to_node_path "${FX18D}/state/redis.json")" "\${sh_script}"
+EOF
+chmod 700 "${FX18D}/config/compose.sh"
+
+# Without --confirm, --drain-waiting MUST fail closed
+if env SMARTLMS_TEST_MODE="1" SMARTLMS_DOCKER_CMD="${FX18D}/bin/mock-docker.sh" \
+  COMPOSE_WRAPPER="${FX18D}/config/compose.sh" PROD_ENV_FILE="${FX18D}/config/production.env" \
+  bash "${INSPECT_QUEUES_SCRIPT}" --drain-waiting > "${FX18D}/unconfirmed.out" 2>&1; then
+  echo "[TEST FAIL] Case 18d: --drain-waiting without --confirm must exit non-zero!" >&2
+  exit 1
+fi
+
+env SMARTLMS_TEST_MODE="1" SMARTLMS_DOCKER_CMD="${FX18D}/bin/mock-docker.sh" \
+  COMPOSE_WRAPPER="${FX18D}/config/compose.sh" PROD_ENV_FILE="${FX18D}/config/production.env" \
+  bash "${INSPECT_QUEUES_SCRIPT}" --status > "${FX18D}/status1.out" 2>&1
+assert_contains "${FX18D}/status1.out" "TOTALS: wait=3" "Case 18d: reports initial waiting job count across queues"
+assert_not_contains "${FX18D}/status1.out" "${REDIS_SECRET_18D}" "Case 18d: REDIS_PASSWORD never leaks into output"
+
+env SMARTLMS_TEST_MODE="1" SMARTLMS_DOCKER_CMD="${FX18D}/bin/mock-docker.sh" \
+  COMPOSE_WRAPPER="${FX18D}/config/compose.sh" PROD_ENV_FILE="${FX18D}/config/production.env" \
+  bash "${INSPECT_QUEUES_SCRIPT}" --pause-all > "${FX18D}/pause.out" 2>&1
+assert_contains "${FX18D}/pause.out" "Paused all 5 BullMQ queues" "Case 18d: pauses all 5 queues"
+
+env SMARTLMS_TEST_MODE="1" SMARTLMS_DOCKER_CMD="${FX18D}/bin/mock-docker.sh" \
+  COMPOSE_WRAPPER="${FX18D}/config/compose.sh" PROD_ENV_FILE="${FX18D}/config/production.env" \
+  bash "${INSPECT_QUEUES_SCRIPT}" --resume-all > "${FX18D}/resume.out" 2>&1
+assert_contains "${FX18D}/resume.out" "Resumed all 5 BullMQ queues" "Case 18d: resumes all 5 queues"
+
+env SMARTLMS_TEST_MODE="1" SMARTLMS_DOCKER_CMD="${FX18D}/bin/mock-docker.sh" \
+  COMPOSE_WRAPPER="${FX18D}/config/compose.sh" PROD_ENV_FILE="${FX18D}/config/production.env" \
+  bash "${INSPECT_QUEUES_SCRIPT}" --drain-waiting --confirm > "${FX18D}/drain.out" 2>&1
+assert_contains "${FX18D}/drain.out" "Drained 3 waiting/paused/prioritized/delayed job(s)" "Case 18d: drains waiting backlog with --confirm"
+assert_contains "${FX18D}/drain.out" "TOTALS: wait=0" "Case 18d: post-drain wait total is 0"
+echo "  -> Case 18 PASSED"
+
 echo ""
-echo "ALL 17 DEPLOY, ROLLBACK, MIGRATION-SAFETY, DB-IDENTITY & SSM ACTIVE-GUARD TEST CASES PASSED!"
+echo "ALL 18 DEPLOY, ROLLBACK, WORKER-TOGGLE, MIGRATION-SAFETY, DB-IDENTITY & SSM ACTIVE-GUARD TEST CASES PASSED!"

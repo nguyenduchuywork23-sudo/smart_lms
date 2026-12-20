@@ -1,6 +1,7 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
+  IsBoolean,
   IsEnum,
   IsInt,
   IsObject,
@@ -200,6 +201,17 @@ export class ReceivedAnonymizedPeerReviewDto {
   submittedAt!: string | null;
 }
 
+export class ProvisionGiteaWorkspaceRequestDto {
+  @ApiPropertyOptional({
+    description:
+      'When true, mints or rotates a one-time scoped Gitea HTTPS Personal Access Token (write:repository, read:user) for git clone/push.',
+    default: false,
+  })
+  @IsOptional()
+  @IsBoolean()
+  issueGitToken?: boolean;
+}
+
 export class ProvisionGiteaWorkspaceResponseDto {
   @ApiProperty({ format: 'uuid' })
   submissionId!: string;
@@ -221,6 +233,16 @@ export class ProvisionGiteaWorkspaceResponseDto {
 
   @ApiProperty({ enum: Object.values(SubmissionStatus) })
   status!: SubmissionStatus;
+
+  @ApiProperty({ example: 'stu-2026001' })
+  giteaUsername!: string;
+
+  @ApiPropertyOptional({
+    nullable: true,
+    description:
+      'One-time scoped Gitea HTTPS Personal Access Token (write:repository, read:user). Returned only when Gitea account is newly auto-created or when issueGitToken=true; never stored by Smart LMS.',
+  })
+  gitHttpToken?: string | null;
 }
 
 export class GiteaWebhookPushDocDto {
@@ -290,6 +312,9 @@ export class SubmissionListRowDto {
   giteaCloneUrl!: string | null;
 
   @ApiPropertyOptional({ nullable: true })
+  giteaUsername?: string | null;
+
+  @ApiPropertyOptional({ nullable: true })
   finalScore!: number | null;
 }
 
@@ -329,6 +354,9 @@ export class FullSubmissionWorkspaceDto {
 
   @ApiPropertyOptional({ nullable: true })
   giteaCloneUrl!: string | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  giteaUsername?: string | null;
 
   @ApiPropertyOptional({ nullable: true })
   finalScore!: number | null;

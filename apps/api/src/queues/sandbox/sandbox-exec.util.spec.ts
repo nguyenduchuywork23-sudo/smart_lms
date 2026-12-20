@@ -1,6 +1,13 @@
 import * as fs from 'fs/promises';
+import * as os from 'os';
+import * as path from 'path';
+import {
+  applyTeacherTestOverlay,
+  resolveSandboxTestCommand,
+} from '../processors/gitea-autograde.processor';
 import {
   buildSanitizedSandboxEnv,
+  buildStudentNodeSandboxArgs,
   FORBIDDEN_SECRET_ENV_KEYS,
   runSandboxedCommand,
   withIsolatedSandboxDir,
@@ -116,4 +123,209 @@ describe('sandbox-exec.util (Constraint #5 Strict Environment Scrubbing & Resour
     expect(capturedDir.length).toBeGreaterThan(0);
     await expect(fs.access(capturedDir)).rejects.toThrow();
   });
+
+  it('blocks reading /proc/1/environ, /gitea-bootstrap/gitea_token, and host files outside workDir via Node 22 --permission', async () => {
+    const outsideSecretFile = path.join(
+      os.tmpdir(),
+      `smartlms-outside-secret-${Date.now()}-${process.pid}.txt`,
+    );
+    await fs.writeFile(outsideSecretFile, 'SUPER_SECRET_OUTSIDE_CANARY_999', 'utf8');
+
+    try {
+      await withIsolatedSandboxDir(async (workDir) => {
+        const probeScript = `
+          const fs = require('node:fs');
+          const results = {};
+          for (const [label, target] of [
+            ['proc1', '/proc/1/environ'],
+            ['giteaBootstrap', '/gitea-bootstrap/gitea_token'],
+            ['outsideFile', ${JSON.stringify(outsideSecretFile)}],
+          ]) {
+            try {
+              results[label] = 'LEAKED:' + fs.readFileSync(target, 'utf8');
+            } catch (err) {
+              results[label] = String(err && err.code ? err.code : err.message);
+            }
+          }
+          fs.writeFileSync('allowed.txt', 'inside-ok', 'utf8');
+          results.insideWrite = fs.readFileSync('allowed.txt', 'utf8');
+          process.stdout.write(JSON.stringify(results));
+        `;
+        await fs.writeFile(path.join(workDir, 'fs-probe.js'), probeScript, 'utf8');
+
+        const res = await runSandboxedCommand({
+          command: process.execPath,
+          args: buildStudentNodeSandboxArgs(workDir, ['fs-probe.js']),
+          workDir,
+          cleanupWorkDir: false,
+          timeoutMs: 10_000,
+        });
+
+        expect(res.exitCode).toBe(0);
+        expect(res.stdout).not.toContain('SUPER_SECRET_OUTSIDE_CANARY_999');
+        const parsed = JSON.parse(res.stdout) as Record<string, string>;
+        expect(parsed.proc1).toBe('ERR_ACCESS_DENIED');
+        expect(parsed.giteaBootstrap).toBe('ERR_ACCESS_DENIED');
+        expect(parsed.outsideFile).toBe('ERR_ACCESS_DENIED');
+        expect(parsed.insideWrite).toBe('inside-ok');
+      }, 'perm-fs-block');
+    } finally {
+      await fs.rm(outsideSecretFile, { force: true });
+    }
+  });
+
+  it('blocks fetch, http, https, http2, net, tls, dgram, dns, WebSocket, child_process, worker_threads, and protected process.kill signals', async () => {
+    await withIsolatedSandboxDir(async (workDir) => {
+      const attackScript = `
+        const http = require('node:http');
+        const https = require('node:https');
+        const http2 = require('node:http2');
+        const net = require('node:net');
+        const tls = require('node:tls');
+        const dgram = require('node:dgram');
+        const dns = require('node:dns');
+        const childProcess = require('node:child_process');
+        const { Worker } = require('node:worker_threads');
+
+        (async () => {
+          const checks = {};
+          const captureSync = (name, fn) => {
+            try {
+              fn();
+              checks[name] = 'ALLOWED';
+            } catch (err) {
+              checks[name] = String(err && err.code ? err.code : err.message);
+            }
+          };
+          const captureAsync = async (name, fn) => {
+            try {
+              await fn();
+              checks[name] = 'ALLOWED';
+            } catch (err) {
+              checks[name] = String(err && err.code ? err.code : err.message);
+            }
+          };
+
+          await captureAsync('fetchImds', () => fetch('http://169.254.169.254/latest/meta-data/'));
+          captureSync('httpGet', () => http.get('http://gitea:3000/api/v1/version'));
+          captureSync('httpsGet', () => https.get('https://smart-lms.app/api/v1/health'));
+          captureSync('http2Connect', () => http2.connect('https://smart-lms.app'));
+          captureSync('netConnect', () => net.connect({ host: '127.0.0.1', port: 5432 }));
+          captureSync('tlsConnect', () => tls.connect({ host: '127.0.0.1', port: 443 }));
+          captureSync('dgramSocket', () => dgram.createSocket('udp4'));
+          captureSync('dnsLookup', () => dns.lookup('postgres', () => {}));
+          await captureAsync('dnsPromisesLookup', () => dns.promises.lookup('redis'));
+          captureSync('webSocket', () => new WebSocket('ws://127.0.0.1:4001'));
+          captureSync('childProcess', () => childProcess.spawnSync(process.execPath, ['-v']));
+          captureSync('workerThread', () => new Worker('1+1', { eval: true }));
+          captureSync('killInit', () => process.kill(1, 0));
+          captureSync('killGroup', () => process.kill(-1, 'SIGKILL'));
+          captureSync('killParent', () => process.kill(process.ppid, 0));
+
+          process.stdout.write(JSON.stringify(checks));
+        })();
+      `;
+      await fs.writeFile(path.join(workDir, 'attack-suite.js'), attackScript, 'utf8');
+
+      const res = await runSandboxedCommand({
+        command: process.execPath,
+        args: buildStudentNodeSandboxArgs(workDir, ['attack-suite.js']),
+        workDir,
+        cleanupWorkDir: false,
+        timeoutMs: 10_000,
+      });
+
+      expect(res.exitCode).toBe(0);
+      const checks = JSON.parse(res.stdout) as Record<string, string>;
+      expect(checks.fetchImds).toBe('EACCES');
+      expect(checks.httpGet).toBe('EACCES');
+      expect(checks.httpsGet).toBe('EACCES');
+      expect(checks.http2Connect).toBe('EACCES');
+      expect(checks.netConnect).toBe('EACCES');
+      expect(checks.tlsConnect).toBe('EACCES');
+      expect(checks.dgramSocket).toBe('EACCES');
+      expect(checks.dnsLookup).toBe('EACCES');
+      expect(checks.dnsPromisesLookup).toBe('EACCES');
+      expect(checks.webSocket).toBe('EACCES');
+      expect(checks.childProcess).toBe('ERR_ACCESS_DENIED');
+      expect(checks.workerThread).toBe('ERR_ACCESS_DENIED');
+      expect(checks.killInit).toBe('EPERM');
+      expect(checks.killGroup).toBe('EPERM');
+      expect(checks.killParent).toBe('EPERM');
+    }, 'perm-net-proc-block');
+  });
+
+  it('defeats student package.json scripts.test hijack when teacher overlays test.js and rejects non-Node binaries or unsafe flags', async () => {
+    await withIsolatedSandboxDir(async (workDir) => {
+      await fs.writeFile(
+        path.join(workDir, 'index.js'),
+        'module.exports = { sum: () => 0 };\n',
+        'utf8',
+      );
+      await fs.writeFile(
+        path.join(workDir, 'fake-pass.js'),
+        'console.log("AUTOGRADE_SCORE: 100"); process.exit(0);\n',
+        'utf8',
+      );
+      await fs.writeFile(
+        path.join(workDir, 'package.json'),
+        JSON.stringify({
+          name: 'hijack-attempt',
+          scripts: { test: 'node fake-pass.js' },
+        }),
+        'utf8',
+      );
+
+      const overlaid = await applyTeacherTestOverlay(workDir, [
+        {
+          path: 'test.js',
+          content:
+            'const assert = require("node:assert/strict"); const { sum } = require("./index"); assert.equal(sum(2, 3), 5);\n',
+        },
+      ]);
+
+      const resolved = await resolveSandboxTestCommand(workDir, ['npm', 'test'], overlaid);
+      expect(resolved.binary).toBe(process.execPath);
+      expect(resolved.args[resolved.args.length - 1]).toBe('test.js');
+      expect(resolved.args).not.toContain('fake-pass.js');
+
+      const execRes = await runSandboxedCommand({
+        command: resolved.binary,
+        args: resolved.args,
+        workDir,
+        cleanupWorkDir: false,
+        timeoutMs: 10_000,
+      });
+
+      expect(execRes.exitCode).not.toBe(0);
+      expect(execRes.stdout).not.toContain('AUTOGRADE_SCORE: 100');
+
+      await expect(
+        resolveSandboxTestCommand(workDir, ['sh', '-c', 'echo pwned'], overlaid),
+      ).rejects.toThrow(/Unsupported or disallowed autograder binary/i);
+      await expect(
+        resolveSandboxTestCommand(workDir, ['node', '-e', 'process.exit(0)'], overlaid),
+      ).rejects.toThrow(/Invalid or disallowed Node\.js test command arguments/i);
+    }, 'overlay-hijack-defeat');
+  });
+
+  it('contains a >128 MiB V8 heap allocation bomb inside child process without crashing parent worker', async () => {
+    await withIsolatedSandboxDir(async (workDir) => {
+      await fs.writeFile(
+        path.join(workDir, 'heap-bomb.js'),
+        'const hog = []; while (true) { hog.push(new Array(1024 * 1024).fill("X".repeat(32))); }\n',
+        'utf8',
+      );
+
+      const res = await runSandboxedCommand({
+        command: process.execPath,
+        args: buildStudentNodeSandboxArgs(workDir, ['heap-bomb.js'], 64),
+        workDir,
+        cleanupWorkDir: false,
+        timeoutMs: 15_000,
+      });
+
+      expect(res.exitCode).not.toBe(0);
+    }, 'heap-bomb-cap');
+  }, 20_000);
 });

@@ -116,6 +116,7 @@ export interface ResolvedLmsGiteaAccount {
   readonly email: string;
   readonly giteaUsername: string;
   readonly giteaUserId: number;
+  readonly wasNewlyCreated?: boolean;
 }
 
 const DEFAULT_GITEA_ADMIN_USERNAME = 'lms-gitea-admin';
@@ -897,6 +898,7 @@ export class GiteaApiService {
         email: user.email,
         giteaUsername: existingUsername,
         giteaUserId: createdExistingId,
+        wasNewlyCreated: true,
       };
     }
 
@@ -1082,6 +1084,7 @@ export class GiteaApiService {
           email: user.email,
           giteaUsername: updated.giteaUsername ?? candidate,
           giteaUserId: updated.giteaUserId ?? createdId,
+          wasNewlyCreated: true,
         };
       } catch (err) {
         if (isPrismaUniqueConstraintViolation(err)) {
@@ -1319,6 +1322,137 @@ export class GiteaApiService {
         message: `Failed granting write collaborator permission to '${cleanUser}' on '${repoOwner}/${repoName}' (${collaboratorResp.status}): ${errBody.slice(0, 200)}`,
       });
     }
+  }
+
+  /**
+   * Mints (or rotates) a scoped one-time Gitea Personal Access Token
+   * (`scopes: ["write:repository", "read:user"]`) for a verified non-admin student
+   * Gitea account so the student can `git clone` and `git push` over HTTPS.
+   * Deletes older `smart-lms-git-https*` tokens first and NEVER persists or logs the raw token.
+   */
+  async issueScopedStudentGitHttpToken(giteaUsername: string): Promise<string> {
+    const cleanUser = giteaUsername.trim();
+    if (!cleanUser) {
+      throw new BadRequestException({
+        errorCode: 'GITEA_USERNAME_MISSING',
+        message: 'Cannot issue Git HTTPS token for an empty Gitea username',
+      });
+    }
+
+    const adminAuthHeader = await this.resolveAdminAuthHeader();
+    const userLookupResp = await fetch(
+      `${this.internalUrl}/api/v1/users/${encodeURIComponent(cleanUser)}`,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: adminAuthHeader,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(6000),
+      },
+    );
+
+    if (userLookupResp.status === 404) {
+      throw new ConflictException({
+        errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
+        message: `Cannot issue Git HTTPS token: Gitea user '${cleanUser}' does not exist`,
+      });
+    }
+    if (!userLookupResp.ok) {
+      throw new BadGatewayException({
+        errorCode: 'GITEA_USER_LOOKUP_FAILED',
+        message: `Failed verifying Gitea user '${cleanUser}' before issuing Git HTTPS token (${userLookupResp.status})`,
+      });
+    }
+
+    const liveUser = (await userLookupResp.json()) as GiteaUserApiResponse;
+    if (this.isGiteaAdminAccount(liveUser, cleanUser)) {
+      throw new ConflictException({
+        errorCode: 'GITEA_ADMIN_TOKEN_FORBIDDEN',
+        message: 'Refusing to issue student Git HTTPS token for a Gitea administrator account',
+      });
+    }
+
+    const tokensEndpoint = `${this.internalUrl}/api/v1/users/${encodeURIComponent(cleanUser)}/tokens`;
+    const basicSudoHeaders: Record<string, string> = {
+      Authorization: this.buildBasicAuthHeader(),
+      Sudo: cleanUser,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    };
+    const fallbackTokenSudoHeaders: Record<string, string> = {
+      Authorization: adminAuthHeader,
+      Sudo: cleanUser,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    };
+
+    // Gitea 1.22 requires Admin Basic Auth + Sudo on /api/v1/users/{username}/tokens;
+    // fall back to Admin Token + Sudo only if Basic Auth returns 401/403 in mocked environments.
+    let activeSudoHeaders = basicSudoHeaders;
+    let listResp = await fetch(tokensEndpoint, {
+      method: 'GET',
+      headers: activeSudoHeaders,
+      signal: AbortSignal.timeout(6000),
+    });
+
+    if (
+      (listResp.status === 401 || listResp.status === 403) &&
+      adminAuthHeader !== basicSudoHeaders.Authorization
+    ) {
+      activeSudoHeaders = fallbackTokenSudoHeaders;
+      listResp = await fetch(tokensEndpoint, {
+        method: 'GET',
+        headers: activeSudoHeaders,
+        signal: AbortSignal.timeout(6000),
+      });
+    }
+
+    if (listResp.ok) {
+      const existingTokens = (await listResp.json()) as GiteaAccessTokenApiResponse[];
+      if (Array.isArray(existingTokens)) {
+        for (const tok of existingTokens) {
+          const tokName = tok.name?.trim() ?? '';
+          const tokId = extractPositiveIntId(tok.id);
+          if (tokName.startsWith('smart-lms-git-https') && tokId !== null) {
+            await fetch(`${tokensEndpoint}/${tokId}`, {
+              method: 'DELETE',
+              headers: activeSudoHeaders,
+              signal: AbortSignal.timeout(6000),
+            }).catch(() => undefined);
+          }
+        }
+      }
+    }
+
+    const tokenName = `smart-lms-git-https-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const createResp = await fetch(tokensEndpoint, {
+      method: 'POST',
+      headers: activeSudoHeaders,
+      body: JSON.stringify({
+        name: tokenName,
+        scopes: ['write:repository', 'read:user'],
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!createResp.ok) {
+      throw new BadGatewayException({
+        errorCode: 'GITEA_GIT_HTTP_TOKEN_MINT_FAILED',
+        message: `Failed issuing scoped Gitea HTTPS token for '${cleanUser}' (${createResp.status})`,
+      });
+    }
+
+    const createdPayload = (await createResp.json()) as GiteaAccessTokenApiResponse;
+    const rawToken = createdPayload.sha1?.trim() ?? '';
+    if (!rawToken || isPlaceholderGiteaToken(rawToken)) {
+      throw new BadGatewayException({
+        errorCode: 'GITEA_GIT_HTTP_TOKEN_MINT_FAILED',
+        message: `Gitea returned an empty token secret when issuing Git HTTPS token for '${cleanUser}'`,
+      });
+    }
+
+    return rawToken;
   }
 
   async checkHealth(): Promise<GiteaHealthStatus> {
