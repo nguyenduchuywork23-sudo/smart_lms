@@ -491,9 +491,24 @@ describe('PR #10 Hardening E2E: Student Git HTTPS Clone/Push, Multi-Layer Node 2
     const student1 = await ctx.prisma.user.findUniqueOrThrow({
       where: { email: 'student1@lms.edu' },
     });
-    const cs301Assignment = await ctx.prisma.assignment.findFirstOrThrow({
-      where: { sectionId: cs301.id },
+    const existingAssignment = await ctx.prisma.assignment.findFirst({
+      orderBy: { createdAt: 'desc' },
     });
+    const targetAssignment =
+      existingAssignment ??
+      (await ctx.prisma.assignment.create({
+        data: {
+          sectionId: cs301.id,
+          title: 'Queue Deadline Nudge Smoke Assignment',
+          instructionsMarkdown: 'Smoke assignment for deadline nudge processor.',
+          submissionMode: 'RICH_TEXT',
+          availableFrom: new Date(Date.now() - 3600_000),
+          dueDate: new Date(Date.now() + 86400_000),
+          hardCutOffDate: new Date(Date.now() + 172800_000),
+          maxScore: 100,
+          isPublished: true,
+        },
+      }));
 
     // 1. gitea-autograde synthetic health probe
     const q1Job = await producer
@@ -523,8 +538,8 @@ describe('PR #10 Hardening E2E: Student Git HTTPS Clone/Push, Multi-Layer Node 2
       }),
       producer.enqueueAcademicWorkflow({
         workflowType: AcademicWorkflowType.DEADLINE_NUDGE,
-        sectionId: cs301.id,
-        assignmentId: cs301Assignment.id,
+        sectionId: targetAssignment.sectionId,
+        assignmentId: targetAssignment.id,
         hoursRemaining: 48,
       }),
       producer.enqueueAcademicWorkflow({
