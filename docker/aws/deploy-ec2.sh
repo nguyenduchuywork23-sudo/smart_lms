@@ -68,6 +68,7 @@ GHCR_USER="${GHCR_USER:-nguyenduchuywork23-sudo}"
 DEPLOY_ENABLE_WORKER="${DEPLOY_ENABLE_WORKER:-false}"
 DEPLOY_ENABLE_GITEA_AUTOGRADE="${DEPLOY_ENABLE_GITEA_AUTOGRADE:-false}"
 EXPECTED_COMPOSE_PROJECT="${EXPECTED_COMPOSE_PROJECT:-smartlms}"
+DEFAULT_WORKER_IMAGE_TAG="${DEFAULT_WORKER_IMAGE_TAG:-${EXPECTED_COMPOSE_PROJECT}-worker}"
 WORKER_COMPOSE_PROFILE="${WORKER_COMPOSE_PROFILE:-autograde-disabled}"
 ALLOW_BACKWARD_DEPLOY="${ALLOW_BACKWARD_DEPLOY:-false}"
 
@@ -619,8 +620,8 @@ verify_worker_healthy() {
     w_running="$(docker_cmd inspect -f '{{.State.Running}}' smart_lms_worker 2>/dev/null || echo 'false')"
     if [[ "${w_running}" == "true" ]]; then
       w_project="$(docker_cmd inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' smart_lms_worker 2>/dev/null || echo '')"
-      if [[ -n "${w_project}" && "${w_project}" != "${EXPECTED_COMPOSE_PROJECT}" ]]; then
-        log "Healthcheck FAILED: ${label} Compose project mismatch (got='${w_project}', expected='${EXPECTED_COMPOSE_PROJECT}')."
+      if [[ -z "${w_project}" || "${w_project}" != "${EXPECTED_COMPOSE_PROJECT}" ]]; then
+        log "Healthcheck FAILED: ${label} Compose project missing or mismatch (got='${w_project}', expected='${EXPECTED_COMPOSE_PROJECT}')."
         return 1
       fi
       w_body="$(docker_cmd exec smart_lms_worker wget -qO- http://127.0.0.1:4001/worker/health 2>/dev/null || echo '')"
@@ -727,7 +728,7 @@ execute_verified_rollback_steps() {
   # Step 3: Restore active service image tags & :previous rollback tags, verifying exact Docker image IDs
   local target_api_tag="${PREV_API_TAG:-smart_lms-api}"
   local target_web_tag="${PREV_WEB_TAG:-smart_lms-web}"
-  local target_worker_tag="${PREV_WORKER_TAG:-smart_lms-worker}"
+  local target_worker_tag="${PREV_WORKER_TAG:-${DEFAULT_WORKER_IMAGE_TAG}}"
   local inspected_id
 
   if [[ -n "${PREV_API_ID}" ]]; then
@@ -907,18 +908,16 @@ execute_verified_rollback_steps() {
         ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
         log "[ROLLBACK_ERROR] Step 4: compose up -d --no-deps --no-build worker failed."
       fi
-      if [[ -n "${PREV_WORKER_ID}" ]]; then
-        local live_worker_id live_worker_project
-        live_worker_id="$(docker_cmd inspect -f '{{.Image}}' smart_lms_worker 2>/dev/null || echo '')"
-        live_worker_project="$(docker_cmd inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' smart_lms_worker 2>/dev/null || echo '')"
-        if [[ "${live_worker_id}" != "${PREV_WORKER_ID}" ]]; then
-          ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
-          log "[ROLLBACK_ERROR] Step 4: running smart_lms_worker image '${live_worker_id}' != expected PREV_WORKER_ID '${PREV_WORKER_ID}'."
-        fi
-        if [[ -n "${live_worker_project}" && "${live_worker_project}" != "${EXPECTED_COMPOSE_PROJECT}" ]]; then
-          ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
-          log "[ROLLBACK_ERROR] Step 4: running smart_lms_worker Compose project '${live_worker_project}' != expected '${EXPECTED_COMPOSE_PROJECT}'."
-        fi
+      local live_worker_id live_worker_project
+      live_worker_id="$(docker_cmd inspect -f '{{.Image}}' smart_lms_worker 2>/dev/null || echo '')"
+      live_worker_project="$(docker_cmd inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' smart_lms_worker 2>/dev/null || echo '')"
+      if [[ -z "${PREV_WORKER_ID}" || -z "${live_worker_id}" || "${live_worker_id}" != "${PREV_WORKER_ID}" ]]; then
+        ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+        log "[ROLLBACK_ERROR] Step 4: running smart_lms_worker image '${live_worker_id}' missing or != expected PREV_WORKER_ID '${PREV_WORKER_ID}'."
+      fi
+      if [[ -z "${live_worker_project}" || "${live_worker_project}" != "${EXPECTED_COMPOSE_PROJECT}" ]]; then
+        ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+        log "[ROLLBACK_ERROR] Step 4: running smart_lms_worker Compose project '${live_worker_project}' missing or != expected '${EXPECTED_COMPOSE_PROJECT}'."
       fi
       if ! verify_worker_healthy "Rollback Worker" "${ROLLBACK_HEALTH_TIMEOUT_SEC}"; then
         ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
@@ -939,9 +938,19 @@ execute_verified_rollback_steps() {
 
     if [[ "${QUEUES_PAUSED_BY_DEPLOY}" == "true" && "${ROLLBACK_ERRORS}" -eq 0 && "${PREV_WORKER_WAS_RUNNING}" == "true" ]]; then
       if [[ "${DEPLOY_ENABLE_GITEA_AUTOGRADE}" == "true" ]]; then
-        run_official_queue_cli "--resume-all" >/dev/null 2>&1 || log "WARNING: Failed resuming queues after rollback."
+        if ! run_official_queue_cli "--resume-all" >/dev/null 2>&1; then
+          ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+          log "[ROLLBACK_ERROR] Step 4: failed resuming all BullMQ queues after rollback."
+        fi
       else
-        run_official_queue_cli "--resume-business" >/dev/null 2>&1 || log "WARNING: Failed resuming business queues after rollback."
+        if ! run_official_queue_cli "--resume-business" >/dev/null 2>&1; then
+          ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+          log "[ROLLBACK_ERROR] Step 4: failed resuming 4 business BullMQ queues after rollback."
+        fi
+        if ! "${COMPOSE_WRAPPER}" exec -T api node dist/queues/inspect-queues.cli.js --pause --queue gitea-autograde >/dev/null 2>&1; then
+          ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+          log "[ROLLBACK_ERROR] Step 4: failed keeping gitea-autograde paused after rollback."
+        fi
       fi
     fi
 
@@ -1052,6 +1061,7 @@ recover_from_persisted_state() {
   BACKUP_FILE="${SAVED_BACKUP_FILE}"
   ROLLBACK_TAGS_MUTATION_STARTED="${SAVED_ROLLBACK_TAGS_MUTATION_STARTED}"
   ROLLBACK_TAGS_ROTATED="${SAVED_ROLLBACK_TAGS_ROTATED}"
+  QUEUES_PAUSED_BY_DEPLOY="${SAVED_QUEUES_PAUSED_BY_DEPLOY}"
   MIGRATION_PHASE_STARTED="${SAVED_MIGRATION_PHASE_STARTED}"
   MIGRATION_IN_FLIGHT="${SAVED_MIGRATION_IN_FLIGHT}"
   MIGRATION_APPLIED="${SAVED_MIGRATION_APPLIED}"
@@ -1131,9 +1141,12 @@ done
 parse_and_validate_app_database_env
 verify_live_app_database_identity
 
+API_RUNNING="$(docker_cmd inspect -f '{{.State.Running}}' smart_lms_api 2>/dev/null || echo 'false')"
 API_COMPOSE_PROJECT="$(docker_cmd inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' smart_lms_api 2>/dev/null || echo '')"
-if [[ -n "${API_COMPOSE_PROJECT}" && "${API_COMPOSE_PROJECT}" != "${EXPECTED_COMPOSE_PROJECT}" ]]; then
-  die "[PREFLIGHT: COMPOSE_PROJECT_MISMATCH] Running smart_lms_api belongs to Compose project '${API_COMPOSE_PROJECT}' (expected '${EXPECTED_COMPOSE_PROJECT}')."
+if [[ "${API_RUNNING}" == "true" ]]; then
+  if [[ -z "${API_COMPOSE_PROJECT}" || "${API_COMPOSE_PROJECT}" != "${EXPECTED_COMPOSE_PROJECT}" ]]; then
+    die "[PREFLIGHT: COMPOSE_PROJECT_MISMATCH] Running smart_lms_api Compose project missing or mismatch (got='${API_COMPOSE_PROJECT}', expected='${EXPECTED_COMPOSE_PROJECT}')."
+  fi
 fi
 
 if [[ "${RECOVER_ONLY_MODE}" == "true" ]]; then
@@ -1305,8 +1318,8 @@ if [[ -z "${PREV_WORKER_ID}" && -n "${PREV_WORKER_TAG}" ]]; then
   PREV_WORKER_ID="$(docker_cmd image inspect -f '{{.Id}}' "${PREV_WORKER_TAG}" 2>/dev/null || echo '')"
 fi
 if [[ -z "${PREV_WORKER_ID}" ]]; then
-  PREV_WORKER_ID="$(docker_cmd image inspect -f '{{.Id}}' "smart_lms-worker" 2>/dev/null || echo '')"
-  [[ -n "${PREV_WORKER_ID}" && -z "${PREV_WORKER_TAG}" ]] && PREV_WORKER_TAG="smart_lms-worker"
+  PREV_WORKER_ID="$(docker_cmd image inspect -f '{{.Id}}' "${DEFAULT_WORKER_IMAGE_TAG}" 2>/dev/null || echo '')"
+  [[ -n "${PREV_WORKER_ID}" && -z "${PREV_WORKER_TAG}" ]] && PREV_WORKER_TAG="${DEFAULT_WORKER_IMAGE_TAG}"
 fi
 PREEXISTING_RB_API_ID="$(docker_cmd image inspect -f '{{.Id}}' "${ROLLBACK_API_REF}" 2>/dev/null || echo '')"
 PREEXISTING_RB_WEB_ID="$(docker_cmd image inspect -f '{{.Id}}' "${ROLLBACK_WEB_REF}" 2>/dev/null || echo '')"
@@ -1502,7 +1515,7 @@ try_pull_and_verify_ghcr_images() {
   docker_cmd tag "${api_ref}" "${PREV_API_TAG:-smart_lms-api}" || die "Failed tagging GHCR API image '${api_ref}'."
   docker_cmd tag "${web_ref}" "${PREV_WEB_TAG:-smart_lms-web}" || die "Failed tagging GHCR Web image '${web_ref}'."
   if [[ -n "${worker_ref}" ]]; then
-    docker_cmd tag "${worker_ref}" "${PREV_WORKER_TAG:-smart_lms-worker}" || die "Failed tagging GHCR Worker image '${worker_ref}'."
+    docker_cmd tag "${worker_ref}" "${PREV_WORKER_TAG:-${DEFAULT_WORKER_IMAGE_TAG}}" || die "Failed tagging GHCR Worker image '${worker_ref}'."
   fi
   log "Mode A (GHCR): Verified OCI revision + NEXT_PUBLIC_API_URL parity and tagged images."
   return 0
@@ -1586,9 +1599,9 @@ if [[ "${DEPLOY_ENABLE_WORKER}" == "true" ]]; then
   verify_worker_healthy "Worker (:4001/worker/health)" "${HEALTH_TIMEOUT_SEC}" "${DEPLOY_ENABLE_GITEA_AUTOGRADE}"
 
   NEW_WORKER_IMG_ID="$(docker_cmd inspect -f '{{.Image}}' smart_lms_worker 2>/dev/null || echo '')"
-  EXPECTED_WORKER_TAG_ID="$(docker_cmd image inspect -f '{{.Id}}' "${PREV_WORKER_TAG:-smart_lms-worker}" 2>/dev/null || echo '')"
-  if [[ -n "${EXPECTED_WORKER_TAG_ID}" && -n "${NEW_WORKER_IMG_ID}" && "${NEW_WORKER_IMG_ID}" != "${EXPECTED_WORKER_TAG_ID}" ]]; then
-    die "Worker image ID mismatch after rollout (running='${NEW_WORKER_IMG_ID}', expected tag ID='${EXPECTED_WORKER_TAG_ID}')."
+  EXPECTED_WORKER_TAG_ID="$(docker_cmd image inspect -f '{{.Id}}' "${PREV_WORKER_TAG:-${DEFAULT_WORKER_IMAGE_TAG}}" 2>/dev/null || echo '')"
+  if [[ -z "${EXPECTED_WORKER_TAG_ID}" || -z "${NEW_WORKER_IMG_ID}" || "${NEW_WORKER_IMG_ID}" != "${EXPECTED_WORKER_TAG_ID}" ]]; then
+    die "Worker image ID verification failed after rollout (running='${NEW_WORKER_IMG_ID}', expected tag ID='${EXPECTED_WORKER_TAG_ID}')."
   fi
 
   if [[ "${DEPLOY_ENABLE_GITEA_AUTOGRADE}" == "true" ]]; then
@@ -1602,7 +1615,10 @@ else
   WORKER_RUNNING="$(docker_cmd inspect -f '{{.State.Running}}' smart_lms_worker 2>/dev/null || echo 'false')"
   if [[ "${WORKER_RUNNING}" == "true" ]]; then
     log "Pausing BullMQ queues via official BullMQ API before stopping smart_lms_worker..."
-    run_official_queue_cli "--pause-all" >/dev/null 2>&1 || true
+    if run_official_queue_cli "--pause-all" >/dev/null 2>&1; then
+      QUEUES_PAUSED_BY_DEPLOY="true"
+      write_deploy_state_atomic
+    fi
     log "Stopping smart_lms_worker because DEPLOY_ENABLE_WORKER=false..."
     COMPOSE_PROFILES="${WORKER_COMPOSE_PROFILE}" "${COMPOSE_WRAPPER}" stop worker >/dev/null 2>&1 || docker_cmd stop smart_lms_worker >/dev/null 2>&1 || true
   fi

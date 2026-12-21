@@ -25,9 +25,12 @@ import {
 } from '../queues.constants';
 import {
   assertAutogradeSandboxAllowed,
+  AUTOGRADE_MAX_TIMEOUT_SEC,
   buildStudentNodeSandboxArgs,
   buildTrustedTeacherHarnessSource,
   computeBufferSha256,
+  executeViaExternalRunner,
+  executeViaIsolatedContainer,
   parseTrustedHarnessVerdict,
   rejectWorkspaceSymlinksAndHardlinks,
   runSandboxedCommand,
@@ -399,11 +402,6 @@ export class GiteaAutogradeProcessor extends WorkerHost {
   ): Promise<GiteaAutogradeJobResult> {
     // 1. Fail-closed OS/container isolation check BEFORE touching DB status or running student code
     const sandboxMode = assertAutogradeSandboxAllowed(process.env);
-    if (sandboxMode !== 'in-process-dev') {
-      throw new Error(
-        `OS_ISOLATION_RUNNER_REQUIRED: Sandbox mode '${sandboxMode}' requires a dedicated zero-credential OS/container runner adapter; refusing to execute student code inside worker`,
-      );
-    }
 
     // 2. Guard RUNNING transition so retries/duplicates never clobber finalized attempts
     const claimAttempt = await this.prisma.submissionAttempt.findUnique?.({
@@ -469,7 +467,8 @@ export class GiteaAutogradeProcessor extends WorkerHost {
       }
     }
 
-    const timeoutMs = Math.min(Math.max(effectiveTimeoutSec, 1), 120) * 1000;
+    const timeoutMs =
+      Math.min(Math.max(effectiveTimeoutSec, 1), AUTOGRADE_MAX_TIMEOUT_SEC) * 1000;
 
     try {
       if (effectiveOverlayFiles.length === 0) {
@@ -572,8 +571,27 @@ export class GiteaAutogradeProcessor extends WorkerHost {
           await harnessHandle.close();
         }
 
-        // Re-verify SHA-256 of every teacher overlay file right before spawning Node
+        // Re-verify SHA-256 of every teacher overlay file right before spawning sandbox
         await verifyTrustedTeacherOverlayIntegrity(workDir, overlayResult.fileSha256ByPath);
+
+        if (sandboxMode === 'external-runner') {
+          return executeViaExternalRunner({
+            workDir,
+            entrypoint: harnessName,
+            readOnlyPaths: [...overlaidPaths, harnessName],
+            timeoutMs,
+            harnessNonce: resultNonce,
+          });
+        }
+
+        if (sandboxMode === 'isolated-container') {
+          return executeViaIsolatedContainer({
+            workDir,
+            entrypoint: harnessName,
+            timeoutMs,
+            resultNonce,
+          });
+        }
 
         return runSandboxedCommand({
           command: process.execPath,
@@ -616,8 +634,9 @@ export class GiteaAutogradeProcessor extends WorkerHost {
       let skippedGradeUpdateReason:
         | 'STALE_ATTEMPT'
         | 'TEACHER_GRADED'
-        | 'ALREADY_PUBLISHED'
+        | 'ALREADY_FINALIZED'
         | null = null;
+      let duplicateFinalized = false;
 
       await this.prisma.$transaction(async (tx) => {
         const subRow = await tx.submission.findUnique?.({
@@ -642,6 +661,17 @@ export class GiteaAutogradeProcessor extends WorkerHost {
           select: { id: true, attemptNumber: true, autogradeStatus: true },
         });
 
+        // Guard inside transaction against duplicate/retry races on an already-finalized attempt
+        if (
+          currentAttemptRow &&
+          (currentAttemptRow.autogradeStatus === AutogradeStatus.PASSED ||
+            currentAttemptRow.autogradeStatus === AutogradeStatus.FAILED)
+        ) {
+          skippedGradeUpdateReason = 'ALREADY_FINALIZED';
+          duplicateFinalized = true;
+          return;
+        }
+
         if (
           subRow &&
           currentAttemptRow &&
@@ -650,9 +680,15 @@ export class GiteaAutogradeProcessor extends WorkerHost {
           skippedGradeUpdateReason = 'STALE_ATTEMPT';
         } else if (subRow?.gradeRecord && subRow.gradeRecord.graderId !== null) {
           skippedGradeUpdateReason = 'TEACHER_GRADED';
-        } else if (subRow?.gradeRecord && subRow.gradeRecord.isPublished === true) {
-          skippedGradeUpdateReason = 'ALREADY_PUBLISHED';
         }
+
+        const feedbackMarkdown = passed
+          ? 'Automated Gitea test suite passed.'
+          : execResult.timedOut
+            ? 'Automated test execution timed out.'
+            : !verdict.verified
+              ? `Automated test verdict rejected (${verdict.failureReason ?? 'missing trusted verdict'}).`
+              : 'Automated Gitea test suite reported failures.';
 
         const logJson: Prisma.InputJsonObject = {
           exitCode: execResult.exitCode,
@@ -672,45 +708,125 @@ export class GiteaAutogradeProcessor extends WorkerHost {
           stderr: stderrExcerpt,
         };
 
-        await tx.submissionAttempt.update({
-          where: { id: payload.attemptId },
-          data: {
-            autogradeStatus,
-            autogradeScore,
-            autogradeLogJson: logJson,
-          },
-        });
+        // Atomically finalize this attempt only if still non-finalized
+        if (typeof tx.submissionAttempt.updateMany === 'function') {
+          const finalizeAttempt = await tx.submissionAttempt.updateMany({
+            where: {
+              id: payload.attemptId,
+              autogradeStatus: {
+                in: [
+                  AutogradeStatus.NOT_APPLICABLE,
+                  AutogradeStatus.QUEUED,
+                  AutogradeStatus.RUNNING,
+                ],
+              },
+            },
+            data: {
+              autogradeStatus,
+              autogradeScore,
+              autogradeLogJson: logJson,
+            },
+          });
+          if (finalizeAttempt.count === 0) {
+            skippedGradeUpdateReason = 'ALREADY_FINALIZED';
+            duplicateFinalized = true;
+            return;
+          }
+        } else {
+          await tx.submissionAttempt.update({
+            where: { id: payload.attemptId },
+            data: {
+              autogradeStatus,
+              autogradeScore,
+              autogradeLogJson: logJson,
+            },
+          });
+        }
 
         if (skippedGradeUpdateReason !== null) {
           return;
         }
 
-        // Write GradeRecord only when no newer attempt exists and no teacher/published grade exists
-        await tx.gradeRecord.upsert({
-          where: { submissionId: payload.submissionId },
-          create: {
-            submissionId: payload.submissionId,
-            attemptId: payload.attemptId,
-            graderId: null,
-            rawScore: autogradeScore,
-            latePenaltyApplied: payload.latePenaltyPercent,
-            finalScore,
-            feedbackMarkdown: passed
-              ? 'Automated Gitea test suite passed.'
-              : execResult.timedOut
-                ? 'Automated test execution timed out.'
-                : !verdict.verified
-                  ? `Automated test verdict rejected (${verdict.failureReason ?? 'missing trusted verdict'}).`
-                  : 'Automated Gitea test suite reported failures.',
-            isPublished: true,
-          },
-          update: {
-            attemptId: payload.attemptId,
-            rawScore: autogradeScore,
-            latePenaltyApplied: payload.latePenaltyPercent,
-            finalScore,
-          },
-        });
+        // Write/update GradeRecord ONLY when:
+        //  - no newer attempt exists (STALE_ATTEMPT already skipped)
+        //  - no teacher grade exists (graderId === null — auto-graded published grades CAN be superseded by a newer valid attempt!)
+        // Use conditional updateMany(where: { submissionId, graderId: null }) to prevent
+        // race conditions with concurrent teacher grading.
+        let gradeUpdated = false;
+        if (subRow?.gradeRecord) {
+          if (typeof tx.gradeRecord.updateMany === 'function') {
+            const res = await tx.gradeRecord.updateMany({
+              where: {
+                submissionId: payload.submissionId,
+                graderId: null,
+              },
+              data: {
+                attemptId: payload.attemptId,
+                rawScore: autogradeScore,
+                latePenaltyApplied: payload.latePenaltyPercent,
+                finalScore,
+                feedbackMarkdown,
+                isPublished: true,
+              },
+            });
+            if (res.count === 0) {
+              // Teacher graded concurrently during transaction!
+              skippedGradeUpdateReason = 'TEACHER_GRADED';
+              return;
+            }
+            gradeUpdated = true;
+          } else {
+            await tx.gradeRecord.upsert({
+              where: { submissionId: payload.submissionId },
+              create: {
+                submissionId: payload.submissionId,
+                attemptId: payload.attemptId,
+                graderId: null,
+                rawScore: autogradeScore,
+                latePenaltyApplied: payload.latePenaltyPercent,
+                finalScore,
+                feedbackMarkdown,
+                isPublished: true,
+              },
+              update: {
+                attemptId: payload.attemptId,
+                rawScore: autogradeScore,
+                latePenaltyApplied: payload.latePenaltyPercent,
+                finalScore,
+                feedbackMarkdown,
+                isPublished: true,
+              },
+            });
+            gradeUpdated = true;
+          }
+        } else {
+          await tx.gradeRecord.upsert({
+            where: { submissionId: payload.submissionId },
+            create: {
+              submissionId: payload.submissionId,
+              attemptId: payload.attemptId,
+              graderId: null,
+              rawScore: autogradeScore,
+              latePenaltyApplied: payload.latePenaltyPercent,
+              finalScore,
+              feedbackMarkdown,
+              isPublished: true,
+            },
+            update: {
+              attemptId: payload.attemptId,
+              rawScore: autogradeScore,
+              latePenaltyApplied: payload.latePenaltyPercent,
+              finalScore,
+              feedbackMarkdown,
+              isPublished: true,
+            },
+          });
+          gradeUpdated = true;
+        }
+
+        if (!gradeUpdated) {
+          return;
+        }
 
         if (currentAttemptRow && typeof tx.submission.updateMany === 'function') {
           await tx.submission.updateMany({
@@ -727,6 +843,12 @@ export class GiteaAutogradeProcessor extends WorkerHost {
           });
         }
       });
+
+      if (duplicateFinalized) {
+        this.logger.warn(
+          `Skipped concurrent duplicate finalization for attempt ${payload.attemptId}`,
+        );
+      }
 
       return {
         attemptId: payload.attemptId,

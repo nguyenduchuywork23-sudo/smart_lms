@@ -278,6 +278,8 @@ services:
       RUN_MIGRATIONS: "false"
       ENABLE_GITEA_AUTOGRADE: "${ENABLE_GITEA_AUTOGRADE:-false}"
       AUTOGRADE_SANDBOX_MODE: "${AUTOGRADE_SANDBOX_MODE:-disabled}"
+      AUTOGRADE_RUNNER_URL: "${AUTOGRADE_RUNNER_URL:-}"
+      AUTOGRADE_RUNNER_AUTH_TOKEN: "${AUTOGRADE_RUNNER_AUTH_TOKEN:-}"
       DATABASE_URL: postgresql://${POSTGRES_USER:-lms_user}:${POSTGRES_PASSWORD:-SmartLmsPgSecret2026!}@postgres:5432/${POSTGRES_DB:-smart_lms}?schema=public
       REDIS_HOST: redis
       REDIS_PORT: "6379"
@@ -312,6 +314,8 @@ services:
       - /tmp/autograde-work:rw,nosuid,nodev,size=128m
     volumes:
       - gitea_bootstrap:/gitea-bootstrap:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4001/worker/health >/dev/null || exit 1"]
       interval: 10s
