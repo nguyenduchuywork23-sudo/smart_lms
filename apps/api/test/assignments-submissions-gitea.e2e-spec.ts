@@ -3,7 +3,6 @@ import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import type { ApiSchemas } from '@smart-lms/shared/generated';
-import { WorkerModule } from '../src/worker.module';
 import {
   AuthenticatedTestSession,
   createE2eTestApp,
@@ -51,9 +50,21 @@ describe('EPIC 6 (US-022 -> US-025): Multi-Modal Assignments, Rubrics, Direct S3
   let student2Session: AuthenticatedTestSession;
   let cs301SectionId = '';
 
+  const savedAutogradeEnv: Record<string, string | undefined> = {};
+
   beforeAll(async () => {
+    for (const [k, v] of Object.entries({
+      ENABLE_GITEA_AUTOGRADE: 'true',
+      AUTOGRADE_SANDBOX_MODE: 'in-process-dev',
+      ALLOW_IN_PROCESS_AUTOGRADE_SANDBOX: 'true',
+    })) {
+      savedAutogradeEnv[k] = process.env[k];
+      process.env[k] = v;
+    }
+
     ctx = await createE2eTestApp();
 
+    const { WorkerModule } = await import('../src/worker.module');
     const workerMod = await Test.createTestingModule({
       imports: [WorkerModule],
     }).compile();
@@ -75,6 +86,13 @@ describe('EPIC 6 (US-022 -> US-025): Multi-Modal Assignments, Rubrics, Direct S3
       await workerApp.close();
     }
     await ctx.app.close();
+    for (const [k, v] of Object.entries(savedAutogradeEnv)) {
+      if (v === undefined) {
+        delete process.env[k];
+      } else {
+        process.env[k] = v;
+      }
+    }
   });
 
   it('US-022: validates Rubric criteria sum against maxScore (400 RUBRIC_POINTS_MISMATCH) and enforces 409 RUBRIC_LOCKED', async () => {

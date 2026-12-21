@@ -6,15 +6,22 @@ import { GiteaModule } from './modules/gitea/gitea.module';
 import { StorageCoreModule } from './modules/storage/storage-core.module';
 import { PrismaModule, PrismaService } from './prisma';
 import {
-  ALL_QUEUE_NAMES,
   buildBullRedisConnectionOptions,
+  isGiteaAutogradeQueueEnabled,
   QueuesWorkerModule,
+  resolveActiveQueueNames,
+  resolveAutogradeSandboxMode,
+  resolveDisabledQueueNames,
 } from './queues';
 
 export interface WorkerHealthReport {
   readonly status: 'ok' | 'degraded';
   readonly service: 'smart-lms-worker';
   readonly queues: readonly LmsQueueName[];
+  readonly activeQueues: readonly LmsQueueName[];
+  readonly disabledQueues: readonly LmsQueueName[];
+  readonly autogradeEnabled: boolean;
+  readonly autogradeSandboxMode: string;
   readonly checks: {
     readonly database: 'up' | 'down';
     readonly redis: 'up' | 'down';
@@ -86,11 +93,20 @@ export class WorkerHealthService implements OnModuleDestroy {
       this.redisProbeClient.disconnect();
     }
 
+    const activeQueues = resolveActiveQueueNames(process.env);
+    const disabledQueues = resolveDisabledQueueNames(process.env);
+    const autogradeEnabled = isGiteaAutogradeQueueEnabled(process.env);
+    const autogradeSandboxMode = resolveAutogradeSandboxMode(process.env);
+
     const healthy = databaseUp && redisUp;
     return {
       status: healthy ? 'ok' : 'degraded',
       service: 'smart-lms-worker',
-      queues: ALL_QUEUE_NAMES,
+      queues: activeQueues,
+      activeQueues,
+      disabledQueues,
+      autogradeEnabled,
+      autogradeSandboxMode,
       checks: {
         database: databaseUp ? 'up' : 'down',
         redis: redisUp ? 'up' : 'down',
@@ -108,7 +124,7 @@ export class WorkerHealthService implements OnModuleDestroy {
     PrismaModule,
     StorageCoreModule,
     GiteaModule,
-    QueuesWorkerModule,
+    QueuesWorkerModule.register(process.env),
   ],
   providers: [WorkerHealthService],
   exports: [WorkerHealthService],

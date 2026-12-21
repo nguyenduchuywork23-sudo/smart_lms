@@ -18,6 +18,7 @@ TOKEN_FILE="${BOOTSTRAP_DIR}/gitea_token"
 APP_INI="/data/gitea/conf/app.ini"
 
 mkdir -p "${BOOTSTRAP_DIR}"
+chmod 755 "${BOOTSTRAP_DIR}"
 
 echo "[gitea-init] Waiting for Gitea /api/healthz at ${GITEA_URL}..."
 ATTEMPTS=0

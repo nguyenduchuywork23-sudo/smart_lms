@@ -3,6 +3,7 @@
 import * as React from 'react';
 import { useRouter } from 'next/navigation';
 import { LogOut } from 'lucide-react';
+import { clearEphemeralGitTokens } from '@/lib/ephemeral-git-tokens';
 import { Button } from '@/components/ui/button';
 
 export function MaintenanceSignOutButton(): React.ReactElement {
@@ -18,6 +19,7 @@ export function MaintenanceSignOutButton(): React.ReactElement {
         credentials: 'include',
       });
     } finally {
+      clearEphemeralGitTokens();
       router.replace('/login');
       router.refresh();
       setBusy(false);

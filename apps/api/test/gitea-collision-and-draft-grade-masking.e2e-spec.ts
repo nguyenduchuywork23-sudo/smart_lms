@@ -715,6 +715,14 @@ describe('PR #6 Regression E2E: Collision-Free Gitea Auto-Account + Collaborator
     const giteaAdminUsername =
       process.env.GITEA_ADMIN_USERNAME?.trim() || 'lms-gitea-admin';
 
+    await ctx.prisma.user.updateMany({
+      where: {
+        giteaUsername: giteaAdminUsername,
+        email: { startsWith: 'admin.claim.' },
+      },
+      data: { giteaUsername: null },
+    });
+
     const [
       stuWrongId,
       stuWrongEmail,

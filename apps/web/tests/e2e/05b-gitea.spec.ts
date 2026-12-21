@@ -42,6 +42,12 @@ test.describe('US-025 (BLOCKED-BY-US-025): Gitea Assignment & Workspace Provisio
     await expect(page.getByTestId('gitea-clone-url')).toContainText('git clone http', {
       timeout: 20_000,
     });
+    await expect(page.getByTestId('gitea-username-badge')).toBeVisible();
+    await page.getByTestId('generate-gitea-http-token-btn').click();
+    await expect(page.getByTestId('gitea-http-token-banner')).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.getByTestId('gitea-http-token-value')).not.toBeEmpty();
 
     await page.screenshot({
       path: screenshotFilePath('12-student-multimodal-gitea-studio.png'),

@@ -11,6 +11,8 @@ export function getPublicApiBaseUrl(): string {
   return (process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:4000/api/v1').replace(/\/$/, '');
 }
 
+import { clearEphemeralGitTokens } from '@/lib/ephemeral-git-tokens';
+
 export class ClientApiError extends Error {
   readonly statusCode: number;
   readonly errorCode: string;
@@ -102,6 +104,7 @@ export async function apiClientRequest<T>(
     if (refreshed) {
       res = await executeFetch();
     } else if (!options.skipRedirectOn401 && typeof window !== 'undefined') {
+      clearEphemeralGitTokens();
       window.location.assign('/login?sessionExpired=1');
     }
   }

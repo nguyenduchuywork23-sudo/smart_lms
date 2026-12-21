@@ -35,6 +35,7 @@ import {
   DraftSavedResponseDto,
   FullSubmissionWorkspaceDto,
   GiteaWebhookAcceptedResponseDto,
+  ProvisionGiteaWorkspaceRequestDto,
   ProvisionGiteaWorkspaceResponseDto,
   SaveSubmissionDraftDto,
   SubmissionAttemptDetailDto,
@@ -472,6 +473,7 @@ export class SubmissionsService {
     sectionId: string,
     assignmentId: string,
     studentId: string,
+    dto?: ProvisionGiteaWorkspaceRequestDto,
   ): Promise<ProvisionGiteaWorkspaceResponseDto> {
     const assignment = await this.loadPublishedAssignmentOrThrow(sectionId, assignmentId);
 
@@ -525,6 +527,10 @@ export class SubmissionsService {
       this.giteaApi.ensureCollisionFreeLmsGiteaAccount(studentId),
     ]);
 
+    const shouldIssueGitToken = Boolean(
+      resolvedGiteaAccount.wasNewlyCreated === true || dto?.issueGitToken === true,
+    );
+
     if (
       existing &&
       existing.giteaRepoOwner &&
@@ -537,6 +543,12 @@ export class SubmissionsService {
         resolvedGiteaAccount.giteaUsername,
         resolvedGiteaAccount,
       );
+      const gitHttpToken = shouldIssueGitToken
+        ? await this.giteaApi.issueScopedStudentGitHttpToken(
+            resolvedGiteaAccount.giteaUsername,
+            resolvedGiteaAccount,
+          )
+        : null;
       return {
         submissionId: existing.id,
         repoOwner: existing.giteaRepoOwner,
@@ -553,6 +565,8 @@ export class SubmissionsService {
           latestAttemptIsLate: Boolean(existing.attempts[0]?.isLate),
           hasAttempts: existing.latestAttemptNumber > 0 || existing.attempts.length > 0,
         }),
+        giteaUsername: resolvedGiteaAccount.giteaUsername,
+        gitHttpToken,
       };
     }
 
@@ -635,6 +649,13 @@ export class SubmissionsService {
 
     await this.redisService.set(`ctx:map:submissionId:${saved.id}`, sectionId, 600);
 
+    const gitHttpToken = shouldIssueGitToken
+      ? await this.giteaApi.issueScopedStudentGitHttpToken(
+          resolvedGiteaAccount.giteaUsername,
+          resolvedGiteaAccount,
+        )
+      : null;
+
     return {
       submissionId: saved.id,
       repoOwner: provisioned.repoOwner,
@@ -648,6 +669,8 @@ export class SubmissionsService {
         latestAttemptIsLate: Boolean(existing?.attempts[0]?.isLate),
         hasAttempts: saved.latestAttemptNumber > 0 || (existing?.attempts.length ?? 0) > 0,
       }),
+      giteaUsername: resolvedGiteaAccount.giteaUsername,
+      gitHttpToken,
     };
   }
 
@@ -885,6 +908,7 @@ export class SubmissionsService {
         },
       },
       include: {
+        student: { select: { giteaUsername: true } },
         attempts: {
           orderBy: { attemptNumber: 'desc' },
           include: {
@@ -927,6 +951,8 @@ export class SubmissionsService {
     }
 
     const isGradePublished = Boolean(submission.gradeRecord?.isPublished);
+    const hasUnpublishedDraftGrade =
+      submission.gradeRecord !== null && !submission.gradeRecord.isPublished;
     const referenceAttempt =
       submission.attempts.find((a) => a.id === submission.gradeRecord?.attemptId) ??
       submission.attempts[0];
@@ -946,6 +972,7 @@ export class SubmissionsService {
           a,
           downloadUrl,
           isGradePublished ? a.annotations : [],
+          hasUnpublishedDraftGrade,
         );
       }),
     );
@@ -974,6 +1001,9 @@ export class SubmissionsService {
       giteaRepoOwner: submission.giteaRepoOwner,
       giteaRepoName: submission.giteaRepoName,
       giteaCloneUrl: submission.giteaCloneUrl,
+      ...(submission.student?.giteaUsername !== undefined
+        ? { giteaUsername: submission.student.giteaUsername }
+        : {}),
       finalScore: isGradePublished ? (submission.gradeRecord?.finalScore ?? null) : null,
       gradeRecord:
         isGradePublished && submission.gradeRecord
@@ -1045,6 +1075,7 @@ export class SubmissionsService {
     const submission = await this.prisma.submission.findUnique({
       where: { id: submissionId },
       include: {
+        student: { select: { giteaUsername: true } },
         assignment: {
           include: {
             rubric: {
@@ -1078,6 +1109,10 @@ export class SubmissionsService {
     const isStudentViewer = viewerRole === SectionRole.STUDENT;
     const isGradePublished = Boolean(submission.gradeRecord?.isPublished);
     const canViewGrade = !isStudentViewer || isGradePublished;
+    const hideAttemptAutogradeForStudent =
+      isStudentViewer &&
+      submission.gradeRecord !== null &&
+      !submission.gradeRecord.isPublished;
     const referenceAttempt =
       submission.attempts.find((a) => a.id === submission.gradeRecord?.attemptId) ??
       submission.attempts[0];
@@ -1097,6 +1132,7 @@ export class SubmissionsService {
           a,
           downloadUrl,
           canViewGrade ? a.annotations : [],
+          hideAttemptAutogradeForStudent,
         );
       }),
     );
@@ -1127,6 +1163,9 @@ export class SubmissionsService {
       giteaRepoOwner: submission.giteaRepoOwner,
       giteaRepoName: submission.giteaRepoName,
       giteaCloneUrl: submission.giteaCloneUrl,
+      ...(submission.student?.giteaUsername !== undefined
+        ? { giteaUsername: submission.student.giteaUsername }
+        : {}),
       finalScore: canViewGrade ? (submission.gradeRecord?.finalScore ?? null) : null,
       gradeRecord:
         canViewGrade && submission.gradeRecord
@@ -1248,6 +1287,7 @@ export class SubmissionsService {
       createdAt: Date;
       updatedAt: Date;
     }> = [],
+    maskAutogradeDetails = false,
   ): SubmissionAttemptDetailDto {
     const mappedAnnotations: InlineAnnotationResponseDto[] = annotations.map((ann) => {
       let box: BoundingBoxDto | null = null;
@@ -1300,8 +1340,9 @@ export class SubmissionsService {
       giteaCommitSha: attempt.giteaCommitSha,
       giteaBranch: attempt.giteaBranch,
       autogradeStatus: attempt.autogradeStatus as AutogradeStatus,
-      autogradeScore: attempt.autogradeScore,
+      autogradeScore: maskAutogradeDetails ? null : attempt.autogradeScore,
       autogradeLogJson:
+        !maskAutogradeDetails &&
         attempt.autogradeLogJson &&
         typeof attempt.autogradeLogJson === 'object' &&
         !Array.isArray(attempt.autogradeLogJson)
