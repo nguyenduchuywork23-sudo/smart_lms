@@ -13,6 +13,8 @@ import {
   buildIsolatedContainerRunArgs,
   buildSanitizedSandboxEnv,
   buildStudentNodeSandboxArgs,
+  buildTrustedTeacherHarnessSource,
+  executeViaExternalRunner,
   FORBIDDEN_SECRET_ENV_KEYS,
   parseTrustedHarnessVerdict,
   rejectWorkspaceSymlinksAndHardlinks,
@@ -519,5 +521,88 @@ describe('sandbox-exec.util (Constraint #5 Strict Environment Scrubbing & Resour
         ).rejects.toThrow(/SYMLINK_TRAVERSAL_BLOCKED/i);
       }
     }, 'trusted-overlay-hardening');
+  });
+
+  it('does not expose globalThis.__SMARTLMS_TEST_CONTEXT__ to student modules and computes score from assertions server-side', async () => {
+    const harnessSrc = buildTrustedTeacherHarnessSource('test.js');
+    expect(harnessSrc).not.toContain("Object.defineProperty(globalThis, '__SMARTLMS_TEST_CONTEXT__'");
+
+    const nonce = 'b1c2d3e4f5a60718293a4b5c6d7e8f90';
+    const assertionOnlyLine = `${TRUSTED_HARNESS_VERDICT_PREFIX}${JSON.stringify({
+      nonce,
+      teacherTestFile: 'test.js',
+      passed: false,
+      score: null,
+      totalAssertions: 4,
+      passedAssertions: 3,
+      failedCount: 1,
+    })}`;
+    const computed = parseTrustedHarnessVerdict({
+      stdout: `${assertionOnlyLine}\n`,
+      exitCode: 1,
+      timedOut: false,
+      expectedNonce: nonce,
+      expectedTeacherTestFile: 'test.js',
+      maxScore: 100,
+    });
+    expect(computed.verified).toBe(true);
+    expect(computed.passed).toBe(false);
+    expect(computed.score).toBe(75);
+  });
+
+  it('executes workspace via external-runner HTTP adapter without passing secrets or arbitrary Docker flags', async () => {
+    const http = await import('http');
+    let receivedBody: Record<string, unknown> | null = null;
+    const server = http.createServer((req, res) => {
+      let data = '';
+      req.on('data', (chunk) => {
+        data += chunk;
+      });
+      req.on('end', () => {
+        receivedBody = JSON.parse(data) as Record<string, unknown>;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            exitCode: 0,
+            signal: null,
+            timedOut: false,
+            durationMs: 42,
+            stdout: 'RUNNER_OK\n',
+            stderr: '',
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          }),
+        );
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address() as { port: number };
+    try {
+      await withIsolatedSandboxDir(async (workDir) => {
+        await fs.writeFile(path.join(workDir, 'index.js'), 'module.exports = 42;\n', 'utf8');
+        await fs.writeFile(path.join(workDir, 'test.js'), 'console.log("ok");\n', 'utf8');
+
+        const result = await executeViaExternalRunner({
+          workDir,
+          entrypoint: 'test.js',
+          readOnlyPaths: ['test.js'],
+          timeoutMs: 120_000, // should be clamped to 30_000
+          runnerUrl: `http://127.0.0.1:${addr.port}`,
+          harnessNonce: '0123456789abcdef0123456789abcdef',
+        });
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toBe('RUNNER_OK\n');
+        expect(result.durationMs).toBe(42);
+        expect(receivedBody).not.toBeNull();
+        expect(receivedBody!.entrypoint).toBe('test.js');
+        expect(receivedBody!.timeoutMs).toBe(30_000);
+        expect(receivedBody!.harnessNonce).toBe('0123456789abcdef0123456789abcdef');
+        expect(JSON.stringify(receivedBody)).not.toMatch(/DATABASE_URL|REDIS_PASSWORD|GITEA_ADMIN_TOKEN/);
+      }, 'ext-runner-adapter');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });
