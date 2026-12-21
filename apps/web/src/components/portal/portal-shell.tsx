@@ -30,6 +30,7 @@ import {
 import { GlobalRole } from '@smart-lms/shared';
 import type { ApiSchemas } from '@smart-lms/shared/generated';
 import { apiClientRequest } from '@/lib/api-client';
+import { clearEphemeralGitTokens } from '@/lib/ephemeral-git-tokens';
 import { cn } from '@/lib/utils';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -166,6 +167,7 @@ export function PortalShell({
     } catch {
       // Clear navigation even if session was already revoked
     } finally {
+      clearEphemeralGitTokens();
       router.replace('/login');
       router.refresh();
     }

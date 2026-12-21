@@ -2,11 +2,14 @@ import {
   BadGatewayException,
   BadRequestException,
   ConflictException,
+  Inject,
   Injectable,
   Logger,
+  Optional,
 } from '@nestjs/common';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
+import { RedisService } from '../../common/services/redis.service';
 import { PrismaService } from '../../prisma';
 
 export interface GiteaHealthStatus {
@@ -322,8 +325,12 @@ export class GiteaApiService {
   private readonly publicUrl: string;
   private cachedMintedAdminToken: string | null = null;
   private inflightTokenMintPromise: Promise<string> | null = null;
+  private readonly activeTokenRotations = new Set<string>();
 
-  constructor(private readonly prisma: PrismaService) {
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() @Inject(RedisService) private readonly redisService?: RedisService,
+  ) {
     this.internalUrl = (
       process.env.GITEA_INTERNAL_URL ??
       process.env.GITEA_URL ??
@@ -1193,17 +1200,22 @@ export class GiteaApiService {
     }
   }
 
-  async ensureRepositoryWriteCollaborator(
-    repoOwner: string,
-    repoName: string,
-    giteaUsername: string,
+  /**
+   * Shared immutable Gitea identity verifier used before BOTH:
+   *  - `PUT /api/v1/repos/{owner}/{repo}/collaborators/{username}` (`write`)
+   *  - `POST /api/v1/users/{username}/tokens` (scoped Git HTTPS PAT issuance/rotation)
+   */
+  private async verifyLiveGiteaUserIdentity(
+    cleanUser: string,
+    adminAuthHeader: string,
     expectedIdentity?: ExpectedGiteaCollaboratorIdentity | null,
-  ): Promise<void> {
-    const cleanUser = giteaUsername.trim();
-    if (!cleanUser) {
-      return;
-    }
-
+    contextLabel = 'collaborator grant',
+  ): Promise<{
+    readonly expectedUserId?: string;
+    readonly expectedGiteaUserId: number;
+    readonly expectedEmail: string;
+    readonly liveUser: GiteaUserApiResponse;
+  }> {
     let expectedUserId = expectedIdentity?.userId;
     let expectedGiteaUserId = extractPositiveIntId(expectedIdentity?.giteaUserId);
     let expectedEmail = expectedIdentity?.email?.trim() ?? '';
@@ -1216,7 +1228,7 @@ export class GiteaApiService {
       if (!dbUser || dbUser.giteaUserId === null || !dbUser.email.trim()) {
         throw new ConflictException({
           errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
-          message: `Cannot grant collaborator access to '${cleanUser}': LMS user lacks a verified bound giteaUserId`,
+          message: `Cannot perform ${contextLabel} for '${cleanUser}': LMS user lacks a verified bound giteaUserId`,
         });
       }
       expectedUserId = dbUser.id;
@@ -1227,35 +1239,31 @@ export class GiteaApiService {
     if (expectedGiteaUserId === null || expectedEmail.length === 0) {
       throw new ConflictException({
         errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
-        message: `Cannot grant collaborator access to '${cleanUser}': expected Gitea identity is incomplete`,
+        message: `Cannot perform ${contextLabel} for '${cleanUser}': expected Gitea identity is incomplete`,
       });
     }
-
-    const authHeader = await this.resolveAdminAuthHeader();
-    const headers: Record<string, string> = {
-      Authorization: authHeader,
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    };
 
     const userCheck = await fetch(
       `${this.internalUrl}/api/v1/users/${encodeURIComponent(cleanUser)}`,
       {
         method: 'GET',
-        headers,
+        headers: {
+          Authorization: adminAuthHeader,
+          Accept: 'application/json',
+        },
         signal: AbortSignal.timeout(6000),
       },
     );
     if (userCheck.status === 404) {
       throw new ConflictException({
         errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
-        message: `Cannot grant collaborator access: Gitea user '${cleanUser}' does not exist in Gitea`,
+        message: `Cannot perform ${contextLabel}: Gitea user '${cleanUser}' does not exist in Gitea`,
       });
     }
     if (!userCheck.ok) {
       throw new BadGatewayException({
         errorCode: 'GITEA_USER_LOOKUP_FAILED',
-        message: `Failed verifying Gitea user '${cleanUser}' prior to collaborator grant (${userCheck.status})`,
+        message: `Failed verifying Gitea user '${cleanUser}' prior to ${contextLabel} (${userCheck.status})`,
       });
     }
 
@@ -1274,7 +1282,7 @@ export class GiteaApiService {
     ) {
       throw new ConflictException({
         errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
-        message: `Pre-grant Gitea identity verification failed for '${cleanUser}' (expected id=${expectedGiteaUserId}, got id=${String(liveId)})`,
+        message: `Pre-${contextLabel} Gitea identity verification failed for '${cleanUser}' (expected id=${expectedGiteaUserId}, got id=${String(liveId)})`,
       });
     }
 
@@ -1286,7 +1294,7 @@ export class GiteaApiService {
     if (!identityVerified) {
       throw new ConflictException({
         errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
-        message: `Pre-grant Gitea email/OAuth verification failed for '${cleanUser}'`,
+        message: `Pre-${contextLabel} Gitea email/OAuth verification failed for '${cleanUser}'`,
       });
     }
 
@@ -1305,6 +1313,39 @@ export class GiteaApiService {
         });
       }
     }
+
+    return {
+      expectedUserId,
+      expectedGiteaUserId,
+      expectedEmail,
+      liveUser,
+    };
+  }
+
+  async ensureRepositoryWriteCollaborator(
+    repoOwner: string,
+    repoName: string,
+    giteaUsername: string,
+    expectedIdentity?: ExpectedGiteaCollaboratorIdentity | null,
+  ): Promise<void> {
+    const cleanUser = giteaUsername.trim();
+    if (!cleanUser) {
+      return;
+    }
+
+    const authHeader = await this.resolveAdminAuthHeader();
+    const headers: Record<string, string> = {
+      Authorization: authHeader,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    };
+
+    await this.verifyLiveGiteaUserIdentity(
+      cleanUser,
+      authHeader,
+      expectedIdentity,
+      'collaborator grant',
+    );
 
     const collaboratorResp = await fetch(
       `${this.internalUrl}/api/v1/repos/${encodeURIComponent(repoOwner)}/${encodeURIComponent(repoName)}/collaborators/${encodeURIComponent(cleanUser)}`,
@@ -1326,11 +1367,18 @@ export class GiteaApiService {
 
   /**
    * Mints (or rotates) a scoped one-time Gitea Personal Access Token
-   * (`scopes: ["write:repository", "read:user"]`) for a verified non-admin student
-   * Gitea account so the student can `git clone` and `git push` over HTTPS.
-   * Deletes older `smart-lms-git-https*` tokens first and NEVER persists or logs the raw token.
+   * (`scopes: ["write:repository", "read:user"]`) for a verified non-admin student:
+   *  1. Re-verifies immutable `giteaUserId`, login, non-admin flag, email/OAuth, and DB uniqueness.
+   *  2. Acquires a per-user rotation lock (in-process + Redis `SET NX EX` with Lua release)
+   *     to prevent concurrent token rotation races.
+   *  3. Fail-closed revocation: aborts WITHOUT minting if listing tokens or revoking any
+   *     existing `smart-lms-git-https*` token fails.
+   *  4. NEVER persists or logs the raw token.
    */
-  async issueScopedStudentGitHttpToken(giteaUsername: string): Promise<string> {
+  async issueScopedStudentGitHttpToken(
+    giteaUsername: string,
+    expectedIdentity?: ExpectedGiteaCollaboratorIdentity | null,
+  ): Promise<string> {
     const cleanUser = giteaUsername.trim();
     if (!cleanUser) {
       throw new BadRequestException({
@@ -1340,119 +1388,162 @@ export class GiteaApiService {
     }
 
     const adminAuthHeader = await this.resolveAdminAuthHeader();
-    const userLookupResp = await fetch(
-      `${this.internalUrl}/api/v1/users/${encodeURIComponent(cleanUser)}`,
-      {
-        method: 'GET',
-        headers: {
-          Authorization: adminAuthHeader,
-          Accept: 'application/json',
-        },
-        signal: AbortSignal.timeout(6000),
-      },
+    const verified = await this.verifyLiveGiteaUserIdentity(
+      cleanUser,
+      adminAuthHeader,
+      expectedIdentity,
+      'Git HTTPS token issuance',
     );
 
-    if (userLookupResp.status === 404) {
+    const lockKey = verified.expectedUserId
+      ? `lock:gitea-pat:${verified.expectedUserId}`
+      : `lock:gitea-pat:gitea:${verified.expectedGiteaUserId}`;
+
+    if (this.activeTokenRotations.has(lockKey)) {
       throw new ConflictException({
-        errorCode: 'GITEA_USER_IDENTITY_MISMATCH',
-        message: `Cannot issue Git HTTPS token: Gitea user '${cleanUser}' does not exist`,
+        errorCode: 'GITEA_TOKEN_ROTATION_IN_PROGRESS',
+        message: `A Git HTTPS token rotation is already in progress for '${cleanUser}'. Please retry shortly.`,
       });
     }
-    if (!userLookupResp.ok) {
-      throw new BadGatewayException({
-        errorCode: 'GITEA_USER_LOOKUP_FAILED',
-        message: `Failed verifying Gitea user '${cleanUser}' before issuing Git HTTPS token (${userLookupResp.status})`,
-      });
-    }
+    this.activeTokenRotations.add(lockKey);
 
-    const liveUser = (await userLookupResp.json()) as GiteaUserApiResponse;
-    if (this.isGiteaAdminAccount(liveUser, cleanUser)) {
-      throw new ConflictException({
-        errorCode: 'GITEA_ADMIN_TOKEN_FORBIDDEN',
-        message: 'Refusing to issue student Git HTTPS token for a Gitea administrator account',
-      });
-    }
+    const lockNonce = crypto.randomBytes(16).toString('hex');
+    let redisLockAcquired = false;
 
-    const tokensEndpoint = `${this.internalUrl}/api/v1/users/${encodeURIComponent(cleanUser)}/tokens`;
-    const basicSudoHeaders: Record<string, string> = {
-      Authorization: this.buildBasicAuthHeader(),
-      Sudo: cleanUser,
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    };
-    const fallbackTokenSudoHeaders: Record<string, string> = {
-      Authorization: adminAuthHeader,
-      Sudo: cleanUser,
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-    };
+    try {
+      if (this.redisService) {
+        redisLockAcquired = await this.redisService.setNx(lockKey, lockNonce, 15);
+        if (!redisLockAcquired) {
+          throw new ConflictException({
+            errorCode: 'GITEA_TOKEN_ROTATION_IN_PROGRESS',
+            message: `A Git HTTPS token rotation is already in progress for '${cleanUser}'. Please retry shortly.`,
+          });
+        }
+      }
 
-    // Gitea 1.22 requires Admin Basic Auth + Sudo on /api/v1/users/{username}/tokens;
-    // fall back to Admin Token + Sudo only if Basic Auth returns 401/403 in mocked environments.
-    let activeSudoHeaders = basicSudoHeaders;
-    let listResp = await fetch(tokensEndpoint, {
-      method: 'GET',
-      headers: activeSudoHeaders,
-      signal: AbortSignal.timeout(6000),
-    });
+      const tokensEndpoint = `${this.internalUrl}/api/v1/users/${encodeURIComponent(cleanUser)}/tokens`;
+      const basicSudoHeaders: Record<string, string> = {
+        Authorization: this.buildBasicAuthHeader(),
+        Sudo: cleanUser,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      };
+      const fallbackTokenSudoHeaders: Record<string, string> = {
+        Authorization: adminAuthHeader,
+        Sudo: cleanUser,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      };
 
-    if (
-      (listResp.status === 401 || listResp.status === 403) &&
-      adminAuthHeader !== basicSudoHeaders.Authorization
-    ) {
-      activeSudoHeaders = fallbackTokenSudoHeaders;
-      listResp = await fetch(tokensEndpoint, {
+      // Gitea 1.22 requires Admin Basic Auth + Sudo on /api/v1/users/{username}/tokens;
+      // fall back to Admin Token + Sudo only if Basic Auth returns 401/403 in mocked environments.
+      let activeSudoHeaders = basicSudoHeaders;
+      let listResp = await fetch(tokensEndpoint, {
         method: 'GET',
         headers: activeSudoHeaders,
         signal: AbortSignal.timeout(6000),
       });
-    }
 
-    if (listResp.ok) {
-      const existingTokens = (await listResp.json()) as GiteaAccessTokenApiResponse[];
-      if (Array.isArray(existingTokens)) {
-        for (const tok of existingTokens) {
-          const tokName = tok.name?.trim() ?? '';
-          const tokId = extractPositiveIntId(tok.id);
-          if (tokName.startsWith('smart-lms-git-https') && tokId !== null) {
-            await fetch(`${tokensEndpoint}/${tokId}`, {
+      if (
+        (listResp.status === 401 || listResp.status === 403) &&
+        adminAuthHeader !== basicSudoHeaders.Authorization
+      ) {
+        activeSudoHeaders = fallbackTokenSudoHeaders;
+        listResp = await fetch(tokensEndpoint, {
+          method: 'GET',
+          headers: activeSudoHeaders,
+          signal: AbortSignal.timeout(6000),
+        });
+      }
+
+      // Fail-closed: NEVER mint a new token if we cannot inspect existing tokens to revoke them
+      if (!listResp.ok) {
+        throw new BadGatewayException({
+          errorCode: 'GITEA_TOKEN_LIST_FAILED',
+          message: `Failed listing existing Gitea tokens for '${cleanUser}' prior to rotation (${listResp.status})`,
+        });
+      }
+
+      const existingTokens = (await listResp.json()) as unknown;
+      if (!Array.isArray(existingTokens)) {
+        throw new BadGatewayException({
+          errorCode: 'GITEA_TOKEN_LIST_FAILED',
+          message: `Gitea returned invalid token list payload for '${cleanUser}'`,
+        });
+      }
+
+      for (const rawTok of existingTokens) {
+        const tok = rawTok as GiteaAccessTokenApiResponse;
+        const tokName = tok.name?.trim() ?? '';
+        const tokId = extractPositiveIntId(tok.id);
+        if (tokName.startsWith('smart-lms-git-https')) {
+          if (tokId === null) {
+            throw new BadGatewayException({
+              errorCode: 'GITEA_TOKEN_REVOKE_FAILED',
+              message: `Existing token '${tokName}' for '${cleanUser}' lacks a valid numeric ID; aborting rotation`,
+            });
+          }
+          let delResp: Response;
+          try {
+            delResp = await fetch(`${tokensEndpoint}/${tokId}`, {
               method: 'DELETE',
               headers: activeSudoHeaders,
               signal: AbortSignal.timeout(6000),
-            }).catch(() => undefined);
+            });
+          } catch (err) {
+            throw new BadGatewayException({
+              errorCode: 'GITEA_TOKEN_REVOKE_FAILED',
+              message: `Failed revoking existing Git HTTPS token #${tokId} for '${cleanUser}': ${err instanceof Error ? err.message : 'network error'}`,
+            });
+          }
+          if (!delResp.ok && delResp.status !== 404) {
+            throw new BadGatewayException({
+              errorCode: 'GITEA_TOKEN_REVOKE_FAILED',
+              message: `Failed revoking existing Git HTTPS token #${tokId} for '${cleanUser}' (HTTP ${delResp.status})`,
+            });
           }
         }
       }
-    }
 
-    const tokenName = `smart-lms-git-https-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-    const createResp = await fetch(tokensEndpoint, {
-      method: 'POST',
-      headers: activeSudoHeaders,
-      body: JSON.stringify({
-        name: tokenName,
-        scopes: ['write:repository', 'read:user'],
-      }),
-      signal: AbortSignal.timeout(8000),
-    });
-
-    if (!createResp.ok) {
-      throw new BadGatewayException({
-        errorCode: 'GITEA_GIT_HTTP_TOKEN_MINT_FAILED',
-        message: `Failed issuing scoped Gitea HTTPS token for '${cleanUser}' (${createResp.status})`,
+      const tokenName = `smart-lms-git-https-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+      const createResp = await fetch(tokensEndpoint, {
+        method: 'POST',
+        headers: activeSudoHeaders,
+        body: JSON.stringify({
+          name: tokenName,
+          scopes: ['write:repository', 'read:user'],
+        }),
+        signal: AbortSignal.timeout(8000),
       });
-    }
 
-    const createdPayload = (await createResp.json()) as GiteaAccessTokenApiResponse;
-    const rawToken = createdPayload.sha1?.trim() ?? '';
-    if (!rawToken || isPlaceholderGiteaToken(rawToken)) {
-      throw new BadGatewayException({
-        errorCode: 'GITEA_GIT_HTTP_TOKEN_MINT_FAILED',
-        message: `Gitea returned an empty token secret when issuing Git HTTPS token for '${cleanUser}'`,
-      });
-    }
+      if (!createResp.ok) {
+        throw new BadGatewayException({
+          errorCode: 'GITEA_GIT_HTTP_TOKEN_MINT_FAILED',
+          message: `Failed issuing scoped Gitea HTTPS token for '${cleanUser}' (${createResp.status})`,
+        });
+      }
 
-    return rawToken;
+      const createdPayload = (await createResp.json()) as GiteaAccessTokenApiResponse;
+      const rawToken = createdPayload.sha1?.trim() ?? '';
+      if (!rawToken || isPlaceholderGiteaToken(rawToken)) {
+        throw new BadGatewayException({
+          errorCode: 'GITEA_GIT_HTTP_TOKEN_MINT_FAILED',
+          message: `Gitea returned an empty token secret when issuing Git HTTPS token for '${cleanUser}'`,
+        });
+      }
+
+      return rawToken;
+    } finally {
+      this.activeTokenRotations.delete(lockKey);
+      if (redisLockAcquired && this.redisService) {
+        const luaRelease =
+          "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+        await this.redisService
+          .getClient()
+          .eval(luaRelease, 1, lockKey, lockNonce)
+          .catch(() => undefined);
+      }
+    }
   }
 
   async checkHealth(): Promise<GiteaHealthStatus> {

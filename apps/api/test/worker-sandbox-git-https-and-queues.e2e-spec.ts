@@ -16,7 +16,7 @@ import {
 } from '@smart-lms/shared';
 import type { ApiSchemas } from '@smart-lms/shared/generated';
 import { QueuesProducerService } from '../src/queues';
-import { WorkerHealthService, WorkerModule } from '../src/worker.module';
+import type { WorkerHealthService as WorkerHealthServiceType } from '../src/worker.module';
 import {
   AuthenticatedTestSession,
   createE2eTestApp,
@@ -50,12 +50,25 @@ describe('PR #10 Hardening E2E: Student Git HTTPS Clone/Push, Multi-Layer Node 2
   let adminSession: AuthenticatedTestSession;
   let teacherSession: AuthenticatedTestSession;
   let sectionId = '';
+  let workerHealthSvcToken: new (...args: never[]) => WorkerHealthServiceType;
+  const savedAutogradeEnv: Record<string, string | undefined> = {};
 
   beforeAll(async () => {
+    for (const [k, v] of Object.entries({
+      ENABLE_GITEA_AUTOGRADE: 'true',
+      AUTOGRADE_SANDBOX_MODE: 'in-process-dev',
+      ALLOW_IN_PROCESS_AUTOGRADE_SANDBOX: 'true',
+    })) {
+      savedAutogradeEnv[k] = process.env[k];
+      process.env[k] = v;
+    }
+
     ctx = await createE2eTestApp();
 
+    const workerModDef = await import('../src/worker.module');
+    workerHealthSvcToken = workerModDef.WorkerHealthService;
     const workerMod = await Test.createTestingModule({
-      imports: [WorkerModule],
+      imports: [workerModDef.WorkerModule],
     }).compile();
     workerApp = workerMod.createNestApplication();
     await workerApp.init();
@@ -96,6 +109,13 @@ describe('PR #10 Hardening E2E: Student Git HTTPS Clone/Push, Multi-Layer Node 2
       await workerApp.close();
     }
     await ctx.app.close();
+    for (const [k, v] of Object.entries(savedAutogradeEnv)) {
+      if (v === undefined) {
+        delete process.env[k];
+      } else {
+        process.env[k] = v;
+      }
+    }
   });
 
   it('executes real Git CLI HTTP clone -> commit -> push using ONLY student giteaUsername + gitHttpToken, blocks adversarial sandbox escapes, and masks draft attempt scores + gradebook CSV', async () => {
@@ -478,7 +498,7 @@ describe('PR #10 Hardening E2E: Student Git HTTPS Clone/Push, Multi-Layer Node 2
   }, 60_000);
 
   it('verifies WorkerHealthService and processes live jobs across all 5 canonical BullMQ queues (gitea-autograde, submission-integrity, curriculum-unlock, telemetry-rollup, academic-workflows)', async () => {
-    const workerHealth = workerApp.get(WorkerHealthService);
+    const workerHealth = workerApp.get(workerHealthSvcToken);
     const healthReport = await workerHealth.checkHealth();
     expect(healthReport.status).toBe('ok');
     expect(healthReport.checks).toEqual({ database: 'up', redis: 'up' });

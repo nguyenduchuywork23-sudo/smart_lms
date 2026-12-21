@@ -546,6 +546,7 @@ export class SubmissionsService {
       const gitHttpToken = shouldIssueGitToken
         ? await this.giteaApi.issueScopedStudentGitHttpToken(
             resolvedGiteaAccount.giteaUsername,
+            resolvedGiteaAccount,
           )
         : null;
       return {
@@ -651,6 +652,7 @@ export class SubmissionsService {
     const gitHttpToken = shouldIssueGitToken
       ? await this.giteaApi.issueScopedStudentGitHttpToken(
           resolvedGiteaAccount.giteaUsername,
+          resolvedGiteaAccount,
         )
       : null;
 

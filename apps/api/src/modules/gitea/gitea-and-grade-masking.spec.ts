@@ -818,10 +818,21 @@ describe('US-025 & US-026 Regression Unit Suite: Collision-Free Gitea Provisioni
       ]);
     });
 
-    it('rotates prior smart-lms-git-https* tokens, mints write:repository+read:user PAT via Sudo, and refuses Gitea admin accounts', async () => {
+    it('rotates prior smart-lms-git-https* tokens, verifies immutable giteaUserId, fails closed on revoke/list errors, blocks concurrent rotations, and refuses admin accounts', async () => {
       process.env.GITEA_ADMIN_TOKEN = 'valid_bootstrapped_token_1234567890';
       const deletedTokenIds: number[] = [];
       let createdScopes: string[] = [];
+      let listStatus = 200;
+      let deleteStatus = 204;
+
+      const mockPrisma = {
+        user: {
+          findFirst: jest.fn().mockResolvedValue(null),
+        },
+        oAuthAccount: {
+          findFirst: jest.fn().mockResolvedValue(null),
+        },
+      } as unknown as PrismaService;
 
       global.fetch = jest.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
@@ -845,6 +856,9 @@ describe('US-025 & US-026 Regression Unit Suite: Collision-Free Gitea Provisioni
           );
         }
         if (url.endsWith('/api/v1/users/stu-pat-01/tokens') && method === 'GET') {
+          if (listStatus !== 200) {
+            return new Response('list failure', { status: listStatus });
+          }
           return new Response(
             JSON.stringify([
               { id: 11, name: 'smart-lms-git-https-old-1' },
@@ -855,7 +869,7 @@ describe('US-025 & US-026 Regression Unit Suite: Collision-Free Gitea Provisioni
         }
         if (url.endsWith('/api/v1/users/stu-pat-01/tokens/11') && method === 'DELETE') {
           deletedTokenIds.push(11);
-          return new Response(null, { status: 204 });
+          return new Response(null, { status: deleteStatus });
         }
         if (url.endsWith('/api/v1/users/stu-pat-01/tokens') && method === 'POST') {
           const parsed = JSON.parse(String(init?.body ?? '{}')) as {
@@ -874,13 +888,69 @@ describe('US-025 & US-026 Regression Unit Suite: Collision-Free Gitea Provisioni
         throw new Error(`Unexpected fetch ${method} ${url}`);
       }) as typeof fetch;
 
-      const svc = new GiteaApiService({} as unknown as PrismaService);
+      const svc = new GiteaApiService(mockPrisma);
+
+      // 1. Refuse admin account
       await expect(
-        svc.issueScopedStudentGitHttpToken('lms-gitea-admin'),
+        svc.issueScopedStudentGitHttpToken('lms-gitea-admin', {
+          userId: 'u-admin',
+          giteaUserId: 1,
+          email: 'admin@lms.edu',
+        }),
       ).rejects.toThrow(ConflictException);
 
-      const minted = await svc.issueScopedStudentGitHttpToken('stu-pat-01');
-      expect(minted).toBe('f'.repeat(40));
+      // 2. Refuse mismatched immutable giteaUserId
+      await expect(
+        svc.issueScopedStudentGitHttpToken('stu-pat-01', {
+          userId: 'u-stu',
+          giteaUserId: 999,
+          email: 'stu.pat@lms.edu',
+        }),
+      ).rejects.toThrow(ConflictException);
+
+      // 3. Fail-closed when token list fails (must NOT mint new token)
+      listStatus = 500;
+      await expect(
+        svc.issueScopedStudentGitHttpToken('stu-pat-01', {
+          userId: 'u-stu',
+          giteaUserId: 42,
+          email: 'stu.pat@lms.edu',
+        }),
+      ).rejects.toThrow(/Failed listing existing Gitea tokens/);
+      expect(createdScopes).toEqual([]);
+
+      // 4. Fail-closed when revoking existing token fails (must NOT mint new token)
+      listStatus = 200;
+      deleteStatus = 500;
+      await expect(
+        svc.issueScopedStudentGitHttpToken('stu-pat-01', {
+          userId: 'u-stu',
+          giteaUserId: 42,
+          email: 'stu.pat@lms.edu',
+        }),
+      ).rejects.toThrow(/Failed revoking existing Git HTTPS token/);
+      expect(createdScopes).toEqual([]);
+
+      // 5. Reject concurrent rotation race for same user
+      deleteStatus = 204;
+      deletedTokenIds.length = 0;
+      const [first, second] = await Promise.allSettled([
+        svc.issueScopedStudentGitHttpToken('stu-pat-01', {
+          userId: 'u-stu',
+          giteaUserId: 42,
+          email: 'stu.pat@lms.edu',
+        }),
+        svc.issueScopedStudentGitHttpToken('stu-pat-01', {
+          userId: 'u-stu',
+          giteaUserId: 42,
+          email: 'stu.pat@lms.edu',
+        }),
+      ]);
+      const fulfilled = [first, second].filter((r) => r.status === 'fulfilled');
+      const rejected = [first, second].filter((r) => r.status === 'rejected');
+      expect(fulfilled.length).toBe(1);
+      expect(rejected.length).toBe(1);
+      expect((fulfilled[0] as PromiseFulfilledResult<string>).value).toBe('f'.repeat(40));
       expect(deletedTokenIds).toEqual([11]);
       expect(createdScopes).toEqual(['write:repository', 'read:user']);
     });

@@ -276,6 +276,8 @@ services:
       WORKER_PORT: "4001"
       WORKER_CONCURRENCY: "${WORKER_CONCURRENCY:-1}"
       RUN_MIGRATIONS: "false"
+      ENABLE_GITEA_AUTOGRADE: "${ENABLE_GITEA_AUTOGRADE:-false}"
+      AUTOGRADE_SANDBOX_MODE: "${AUTOGRADE_SANDBOX_MODE:-disabled}"
       DATABASE_URL: postgresql://${POSTGRES_USER:-lms_user}:${POSTGRES_PASSWORD:-SmartLmsPgSecret2026!}@postgres:5432/${POSTGRES_DB:-smart_lms}?schema=public
       REDIS_HOST: redis
       REDIS_PORT: "6379"

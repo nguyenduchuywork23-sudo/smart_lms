@@ -6,6 +6,12 @@ import type { ApiSchemas } from '@smart-lms/shared/generated';
 import { apiClientRequest } from '@/lib/api-client';
 import { toNullableNumber, toNullableString } from '@/lib/curriculum-helpers';
 import { formatDateTime } from '@/lib/utils';
+import {
+  deleteEphemeralGitToken,
+  getEphemeralGitToken,
+  setEphemeralGitToken,
+  syncEphemeralGitTokenOwner,
+} from '@/lib/ephemeral-git-tokens';
 import { useToast } from '@/components/ui/toast-provider';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -17,9 +23,8 @@ export interface GiteaWorkspacePanelProps {
   onWorkspaceRefresh: () => Promise<void>;
 }
 
-// Ephemeral in-memory map (never persisted to localStorage/sessionStorage) so one-time
-// tokens survive parent workspace refresh remounts within the current SPA view until dismissed.
-const ephemeralOneTimeGitTokensByAssignment = new Map<string, string>();
+// Session-scoped one-time token storage lives in `@/lib/ephemeral-git-tokens`
+// and is automatically cleared on logout, login, account change, and 401 expiry.
 
 export function GiteaWorkspacePanel({
   sectionId,
@@ -33,13 +38,17 @@ export function GiteaWorkspacePanel({
   const [isRefreshing, setIsRefreshing] = React.useState<boolean>(false);
   const [provisionedInfo, setProvisionedInfo] =
     React.useState<ApiSchemas['ProvisionGiteaWorkspaceResponseDto'] | null>(null);
-  const [oneTimeGitToken, setOneTimeGitToken] = React.useState<string | null>(
-    () => ephemeralOneTimeGitTokensByAssignment.get(assignment.id) ?? null,
+  const currentStudentId = workspace?.studentId ?? null;
+  const [oneTimeGitToken, setOneTimeGitToken] = React.useState<string | null>(() =>
+    getEphemeralGitToken(currentStudentId, assignment.id),
   );
 
   React.useEffect(() => {
-    setOneTimeGitToken(ephemeralOneTimeGitTokensByAssignment.get(assignment.id) ?? null);
-  }, [assignment.id]);
+    if (currentStudentId) {
+      syncEphemeralGitTokenOwner(currentStudentId);
+    }
+    setOneTimeGitToken(getEphemeralGitToken(currentStudentId, assignment.id));
+  }, [currentStudentId, assignment.id]);
 
   const cloneUrl =
     provisionedInfo?.cloneUrl ?? toNullableString(workspace?.giteaCloneUrl);
@@ -67,7 +76,9 @@ export function GiteaWorkspacePanel({
       setProvisionedInfo(res);
       const mintedToken = toNullableString(res.gitHttpToken);
       if (mintedToken) {
-        ephemeralOneTimeGitTokensByAssignment.set(assignment.id, mintedToken);
+        if (currentStudentId) {
+          setEphemeralGitToken(currentStudentId, assignment.id, mintedToken);
+        }
         setOneTimeGitToken(mintedToken);
       }
       if (!issueGitToken) {
@@ -218,7 +229,7 @@ export function GiteaWorkspacePanel({
                   variant="ghost"
                   className="h-6 px-2 text-[11px] text-amber-200 hover:text-white"
                   onClick={() => {
-                    ephemeralOneTimeGitTokensByAssignment.delete(assignment.id);
+                    deleteEphemeralGitToken(currentStudentId, assignment.id);
                     setOneTimeGitToken(null);
                   }}
                 >

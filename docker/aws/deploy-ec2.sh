@@ -66,6 +66,8 @@ GHCR_TOKEN_FILE="${GHCR_TOKEN_FILE:-${RUNTIME_CONFIG_DIR}/ghcr_token}"
 GHCR_USER="${GHCR_USER:-nguyenduchuywork23-sudo}"
 
 DEPLOY_ENABLE_WORKER="${DEPLOY_ENABLE_WORKER:-false}"
+DEPLOY_ENABLE_GITEA_AUTOGRADE="${DEPLOY_ENABLE_GITEA_AUTOGRADE:-false}"
+EXPECTED_COMPOSE_PROJECT="${EXPECTED_COMPOSE_PROJECT:-smartlms}"
 WORKER_COMPOSE_PROFILE="${WORKER_COMPOSE_PROFILE:-autograde-disabled}"
 ALLOW_BACKWARD_DEPLOY="${ALLOW_BACKWARD_DEPLOY:-false}"
 
@@ -140,6 +142,7 @@ PRE_RUNTIME_WEB_DF_SHA=""
 BACKUP_FILE=""
 ROLLBACK_TAGS_MUTATION_STARTED="false"
 ROLLBACK_TAGS_ROTATED="false"
+QUEUES_PAUSED_BY_DEPLOY="false"
 MIGRATION_PHASE_STARTED="false"
 MIGRATION_IN_FLIGHT="false"
 MIGRATION_APPLIED="false"
@@ -224,6 +227,7 @@ PRE_RUNTIME_WEB_DF_SHA=${PRE_RUNTIME_WEB_DF_SHA}
 BACKUP_FILE=${BACKUP_FILE}
 ROLLBACK_TAGS_MUTATION_STARTED=${ROLLBACK_TAGS_MUTATION_STARTED}
 ROLLBACK_TAGS_ROTATED=${ROLLBACK_TAGS_ROTATED}
+QUEUES_PAUSED_BY_DEPLOY=${QUEUES_PAUSED_BY_DEPLOY}
 MIGRATION_PHASE_STARTED=${MIGRATION_PHASE_STARTED}
 MIGRATION_IN_FLIGHT=${MIGRATION_IN_FLIGHT}
 MIGRATION_APPLIED=${MIGRATION_APPLIED}
@@ -253,6 +257,7 @@ SAVED_PRE_RUNTIME_WEB_DF_SHA=""
 SAVED_BACKUP_FILE=""
 SAVED_ROLLBACK_TAGS_MUTATION_STARTED="false"
 SAVED_ROLLBACK_TAGS_ROTATED="false"
+SAVED_QUEUES_PAUSED_BY_DEPLOY="false"
 SAVED_MIGRATION_PHASE_STARTED="false"
 SAVED_MIGRATION_IN_FLIGHT="false"
 SAVED_MIGRATION_APPLIED="false"
@@ -280,7 +285,9 @@ load_persisted_deploy_state() {
   SAVED_HAD_RUNTIME_WEB_DOCKERFILE=0
   SAVED_PRE_RUNTIME_WEB_DF_SHA=""
   SAVED_BACKUP_FILE=""
+  SAVED_ROLLBACK_TAGS_MUTATION_STARTED="false"
   SAVED_ROLLBACK_TAGS_ROTATED="false"
+  SAVED_QUEUES_PAUSED_BY_DEPLOY="false"
   SAVED_MIGRATION_PHASE_STARTED="false"
   SAVED_MIGRATION_IN_FLIGHT="false"
   SAVED_MIGRATION_APPLIED="false"
@@ -311,6 +318,7 @@ load_persisted_deploy_state() {
       BACKUP_FILE) SAVED_BACKUP_FILE="${v}" ;;
       ROLLBACK_TAGS_MUTATION_STARTED) SAVED_ROLLBACK_TAGS_MUTATION_STARTED="${v}" ;;
       ROLLBACK_TAGS_ROTATED) SAVED_ROLLBACK_TAGS_ROTATED="${v}" ;;
+      QUEUES_PAUSED_BY_DEPLOY) SAVED_QUEUES_PAUSED_BY_DEPLOY="${v}" ;;
       MIGRATION_PHASE_STARTED) SAVED_MIGRATION_PHASE_STARTED="${v}" ;;
       MIGRATION_IN_FLIGHT) SAVED_MIGRATION_IN_FLIGHT="${v}" ;;
       MIGRATION_APPLIED) SAVED_MIGRATION_APPLIED="${v}" ;;
@@ -601,16 +609,29 @@ verify_web_http_200() {
 verify_worker_healthy() {
   local label="$1"
   local timeout_sec="$2"
+  local expect_autograde="${3:-}"
   local elapsed=0
   local w_running="false"
+  local w_project=""
   local w_body=""
 
   while (( elapsed < timeout_sec )); do
     w_running="$(docker_cmd inspect -f '{{.State.Running}}' smart_lms_worker 2>/dev/null || echo 'false')"
     if [[ "${w_running}" == "true" ]]; then
+      w_project="$(docker_cmd inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' smart_lms_worker 2>/dev/null || echo '')"
+      if [[ -n "${w_project}" && "${w_project}" != "${EXPECTED_COMPOSE_PROJECT}" ]]; then
+        log "Healthcheck FAILED: ${label} Compose project mismatch (got='${w_project}', expected='${EXPECTED_COMPOSE_PROJECT}')."
+        return 1
+      fi
       w_body="$(docker_cmd exec smart_lms_worker wget -qO- http://127.0.0.1:4001/worker/health 2>/dev/null || echo '')"
       if printf '%s' "${w_body}" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
-        log "Healthcheck OK: ${label} (:4001/worker/health -> status=ok) in ${elapsed}s."
+        if [[ -n "${expect_autograde}" ]] && printf '%s' "${w_body}" | grep -Fq '"autogradeEnabled"'; then
+          if ! printf '%s' "${w_body}" | grep -Eq "\"autogradeEnabled\"[[:space:]]*:[[:space:]]*${expect_autograde}"; then
+            log "Healthcheck FAILED: ${label} autogradeEnabled mismatch (expected=${expect_autograde}, body=${w_body:0:180})."
+            return 1
+          fi
+        fi
+        log "Healthcheck OK: ${label} (:4001/worker/health -> status=ok, project=${w_project:-n/a}) in ${elapsed}s."
         return 0
       fi
     fi
@@ -618,8 +639,13 @@ verify_worker_healthy() {
     elapsed=$(( elapsed + HEALTH_POLL_INTERVAL_SEC ))
   done
 
-  log "Healthcheck FAILED after ${timeout_sec}s: ${label} (running=${w_running}, body=${w_body:0:120})"
+  log "Healthcheck FAILED after ${timeout_sec}s: ${label} (running=${w_running}, project=${w_project}, body=${w_body:0:120})"
   return 1
+}
+
+run_official_queue_cli() {
+  local cli_action="$1"
+  "${COMPOSE_WRAPPER}" exec -T api node dist/queues/inspect-queues.cli.js "${cli_action}"
 }
 
 # Core step-by-step post-condition verified rollback/recovery engine.
@@ -882,11 +908,16 @@ execute_verified_rollback_steps() {
         log "[ROLLBACK_ERROR] Step 4: compose up -d --no-deps --no-build worker failed."
       fi
       if [[ -n "${PREV_WORKER_ID}" ]]; then
-        local live_worker_id
+        local live_worker_id live_worker_project
         live_worker_id="$(docker_cmd inspect -f '{{.Image}}' smart_lms_worker 2>/dev/null || echo '')"
+        live_worker_project="$(docker_cmd inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' smart_lms_worker 2>/dev/null || echo '')"
         if [[ "${live_worker_id}" != "${PREV_WORKER_ID}" ]]; then
           ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
           log "[ROLLBACK_ERROR] Step 4: running smart_lms_worker image '${live_worker_id}' != expected PREV_WORKER_ID '${PREV_WORKER_ID}'."
+        fi
+        if [[ -n "${live_worker_project}" && "${live_worker_project}" != "${EXPECTED_COMPOSE_PROJECT}" ]]; then
+          ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+          log "[ROLLBACK_ERROR] Step 4: running smart_lms_worker Compose project '${live_worker_project}' != expected '${EXPECTED_COMPOSE_PROJECT}'."
         fi
       fi
       if ! verify_worker_healthy "Rollback Worker" "${ROLLBACK_HEALTH_TIMEOUT_SEC}"; then
@@ -903,6 +934,14 @@ execute_verified_rollback_steps() {
           ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
           log "[ROLLBACK_ERROR] Step 4: failed stopping smart_lms_worker when PREV_WORKER_WAS_RUNNING=false."
         fi
+      fi
+    fi
+
+    if [[ "${QUEUES_PAUSED_BY_DEPLOY}" == "true" && "${ROLLBACK_ERRORS}" -eq 0 && "${PREV_WORKER_WAS_RUNNING}" == "true" ]]; then
+      if [[ "${DEPLOY_ENABLE_GITEA_AUTOGRADE}" == "true" ]]; then
+        run_official_queue_cli "--resume-all" >/dev/null 2>&1 || log "WARNING: Failed resuming queues after rollback."
+      else
+        run_official_queue_cli "--resume-business" >/dev/null 2>&1 || log "WARNING: Failed resuming business queues after rollback."
       fi
     fi
 
@@ -1065,6 +1104,10 @@ if [[ "${RECOVER_ONLY_MODE}" != "true" ]]; then
   if [[ "${DEPLOY_ENABLE_WORKER}" != "false" && "${DEPLOY_ENABLE_WORKER}" != "true" ]]; then
     die "Invalid DEPLOY_ENABLE_WORKER '${DEPLOY_ENABLE_WORKER}' (expected 'false' or 'true')."
   fi
+
+  if [[ "${DEPLOY_ENABLE_GITEA_AUTOGRADE}" != "false" && "${DEPLOY_ENABLE_GITEA_AUTOGRADE}" != "true" ]]; then
+    die "Invalid DEPLOY_ENABLE_GITEA_AUTOGRADE '${DEPLOY_ENABLE_GITEA_AUTOGRADE}' (expected 'false' or 'true')."
+  fi
 fi
 
 exec 9>"${LOCK_FILE}"
@@ -1087,6 +1130,11 @@ done
 
 parse_and_validate_app_database_env
 verify_live_app_database_identity
+
+API_COMPOSE_PROJECT="$(docker_cmd inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' smart_lms_api 2>/dev/null || echo '')"
+if [[ -n "${API_COMPOSE_PROJECT}" && "${API_COMPOSE_PROJECT}" != "${EXPECTED_COMPOSE_PROJECT}" ]]; then
+  die "[PREFLIGHT: COMPOSE_PROJECT_MISMATCH] Running smart_lms_api belongs to Compose project '${API_COMPOSE_PROJECT}' (expected '${EXPECTED_COMPOSE_PROJECT}')."
+fi
 
 if [[ "${RECOVER_ONLY_MODE}" == "true" ]]; then
   [[ -f "${DEPLOY_STATE_FILE}" ]] || die "No persisted deploy state file found at '${DEPLOY_STATE_FILE}' for --recover-interrupted."
@@ -1288,6 +1336,7 @@ STATE_STATUS="IN_PROGRESS"
 PHASE="ARMED_PRE_MUTATION"
 ROLLBACK_TAGS_MUTATION_STARTED="false"
 ROLLBACK_TAGS_ROTATED="false"
+QUEUES_PAUSED_BY_DEPLOY="false"
 MIGRATION_PHASE_STARTED="false"
 MIGRATION_IN_FLIGHT="false"
 MIGRATION_APPLIED="false"
@@ -1523,12 +1572,37 @@ log "Updating 'web' container (--no-deps --no-build, strategy=${EFFECTIVE_IMAGE_
 verify_web_http_200 "Web (:3000/api/health + /login)" "${HEALTH_TIMEOUT_SEC}"
 
 if [[ "${DEPLOY_ENABLE_WORKER}" == "true" ]]; then
-  log "DEPLOY_ENABLE_WORKER=true: Starting 'worker' container (--no-deps --no-build, profile=${WORKER_COMPOSE_PROFILE})..."
-  COMPOSE_PROFILES="${WORKER_COMPOSE_PROFILE}" "${COMPOSE_WRAPPER}" up -d --no-deps --no-build worker
-  verify_worker_healthy "Worker (:4001/worker/health)" "${HEALTH_TIMEOUT_SEC}"
+  if [[ "${PREV_WORKER_WAS_RUNNING}" == "true" ]]; then
+    log "Pausing BullMQ queues via official BullMQ API before replacing smart_lms_worker..."
+    if run_official_queue_cli "--pause-all"; then
+      QUEUES_PAUSED_BY_DEPLOY="true"
+      write_deploy_state_atomic
+    else
+      die "Failed pausing BullMQ queues via official BullMQ API prior to worker rollout."
+    fi
+  fi
+  log "DEPLOY_ENABLE_WORKER=true (ENABLE_GITEA_AUTOGRADE=${DEPLOY_ENABLE_GITEA_AUTOGRADE}): Starting 'worker' container (--no-deps --no-build, profile=${WORKER_COMPOSE_PROFILE}, project=${EXPECTED_COMPOSE_PROJECT})..."
+  ENABLE_GITEA_AUTOGRADE="${DEPLOY_ENABLE_GITEA_AUTOGRADE}" COMPOSE_PROFILES="${WORKER_COMPOSE_PROFILE}" "${COMPOSE_WRAPPER}" up -d --no-deps --no-build worker
+  verify_worker_healthy "Worker (:4001/worker/health)" "${HEALTH_TIMEOUT_SEC}" "${DEPLOY_ENABLE_GITEA_AUTOGRADE}"
+
+  NEW_WORKER_IMG_ID="$(docker_cmd inspect -f '{{.Image}}' smart_lms_worker 2>/dev/null || echo '')"
+  EXPECTED_WORKER_TAG_ID="$(docker_cmd image inspect -f '{{.Id}}' "${PREV_WORKER_TAG:-smart_lms-worker}" 2>/dev/null || echo '')"
+  if [[ -n "${EXPECTED_WORKER_TAG_ID}" && -n "${NEW_WORKER_IMG_ID}" && "${NEW_WORKER_IMG_ID}" != "${EXPECTED_WORKER_TAG_ID}" ]]; then
+    die "Worker image ID mismatch after rollout (running='${NEW_WORKER_IMG_ID}', expected tag ID='${EXPECTED_WORKER_TAG_ID}')."
+  fi
+
+  if [[ "${DEPLOY_ENABLE_GITEA_AUTOGRADE}" == "true" ]]; then
+    run_official_queue_cli "--resume-all" || die "Failed resuming BullMQ queues after worker rollout."
+  else
+    run_official_queue_cli "--resume-business" || die "Failed resuming 4 business BullMQ queues after worker rollout."
+    "${COMPOSE_WRAPPER}" exec -T api node dist/queues/inspect-queues.cli.js --pause --queue gitea-autograde \
+      || die "Failed ensuring gitea-autograde queue stays paused when DEPLOY_ENABLE_GITEA_AUTOGRADE=false."
+  fi
 else
   WORKER_RUNNING="$(docker_cmd inspect -f '{{.State.Running}}' smart_lms_worker 2>/dev/null || echo 'false')"
   if [[ "${WORKER_RUNNING}" == "true" ]]; then
+    log "Pausing BullMQ queues via official BullMQ API before stopping smart_lms_worker..."
+    run_official_queue_cli "--pause-all" >/dev/null 2>&1 || true
     log "Stopping smart_lms_worker because DEPLOY_ENABLE_WORKER=false..."
     COMPOSE_PROFILES="${WORKER_COMPOSE_PROFILE}" "${COMPOSE_WRAPPER}" stop worker >/dev/null 2>&1 || docker_cmd stop smart_lms_worker >/dev/null 2>&1 || true
   fi
@@ -1536,7 +1610,7 @@ else
   if [[ "${WORKER_STILL_RUNNING}" == "true" ]]; then
     die "smart_lms_worker is still running despite DEPLOY_ENABLE_WORKER=false."
   fi
-  log "Verified BullMQ Auto-Grader 'worker' remains stopped (DEPLOY_ENABLE_WORKER=false)."
+  log "Verified BullMQ 'worker' remains stopped (DEPLOY_ENABLE_WORKER=false)."
 fi
 
 # ------------------------------------------------------------------------------

@@ -39,51 +39,70 @@ describe('GiteaAutogradeProcessor, TelemetryRollupProcessor & WorkerHealthServic
     });
 
     it('redacts embedded Gitea admin tokens when repository fetch fails and marks attempt SYSTEM_ERROR', async () => {
-      const attemptId = '11111111-1111-4111-8111-111111111111';
-      const updateAttemptMock = jest.fn().mockResolvedValue({});
-      const mockPrisma = {
-        submissionAttempt: { update: updateAttemptMock },
-      } as unknown as PrismaService;
+      const savedMode = process.env.AUTOGRADE_SANDBOX_MODE;
+      const savedAllow = process.env.ALLOW_IN_PROCESS_AUTOGRADE_SANDBOX;
+      process.env.AUTOGRADE_SANDBOX_MODE = 'in-process-dev';
+      process.env.ALLOW_IN_PROCESS_AUTOGRADE_SANDBOX = 'true';
 
-      const giteaService = new GiteaApiService(mockPrisma);
-      jest
-        .spyOn(giteaService, 'buildInternalAuthenticatedCloneUrl')
-        .mockResolvedValue('http://lms-gitea-admin:super_secret_token_999@127.0.0.1:1/org/repo.git');
+      try {
+        const attemptId = '11111111-1111-4111-8111-111111111111';
+        const updateAttemptMock = jest.fn().mockResolvedValue({});
+        const mockPrisma = {
+          submissionAttempt: { update: updateAttemptMock },
+        } as unknown as PrismaService;
 
-      const processor = new GiteaAutogradeProcessor(mockPrisma, giteaService);
+        const giteaService = new GiteaApiService(mockPrisma);
+        jest
+          .spyOn(giteaService, 'buildInternalAuthenticatedCloneUrl')
+          .mockResolvedValue('http://lms-gitea-admin:super_secret_token_999@127.0.0.1:1/org/repo.git');
 
-      await expect(
-        processor.process({
-          name: 'autograde-commit',
-          attemptsMade: 0,
-          data: {
-            submissionId: '22222222-2222-4222-8222-222222222222',
-            attemptId,
-            assignmentId: '33333333-3333-4333-8333-333333333333',
-            sectionId: '44444444-4444-4444-8444-444444444444',
-            studentId: '55555555-5555-4555-8555-555555555555',
-            repoOwner: '2026f-cs301-01',
-            repoName: 'lab1-stu1',
-            cloneUrl: 'http://localhost:3002/2026f-cs301-01/lab1-stu1.git',
-            commitSha: 'abcdef1234567',
-            branch: 'main',
-            timeoutSec: 5,
-            maxScore: 100,
-            latePenaltyPercent: 10,
-          },
-        } as unknown as Job<never>),
-      ).rejects.toThrow();
+        const processor = new GiteaAutogradeProcessor(mockPrisma, giteaService);
 
-      // Verify RUNNING then SYSTEM_ERROR states and zero leaked secret token
-      expect(updateAttemptMock).toHaveBeenCalledWith({
-        where: { id: attemptId },
-        data: { autogradeStatus: AutogradeStatus.RUNNING },
-      });
-      const lastCallArg = updateAttemptMock.mock.calls[1]?.[0] as {
-        data: { autogradeStatus: string; autogradeLogJson: { systemError: string } };
-      };
-      expect(lastCallArg.data.autogradeStatus).toBe(AutogradeStatus.SYSTEM_ERROR);
-      expect(lastCallArg.data.autogradeLogJson.systemError).not.toContain('super_secret_token_999');
+        await expect(
+          processor.process({
+            name: 'autograde-commit',
+            attemptsMade: 0,
+            data: {
+              submissionId: '22222222-2222-4222-8222-222222222222',
+              attemptId,
+              assignmentId: '33333333-3333-4333-8333-333333333333',
+              sectionId: '44444444-4444-4444-8444-444444444444',
+              studentId: '55555555-5555-4555-8555-555555555555',
+              repoOwner: '2026f-cs301-01',
+              repoName: 'lab1-stu1',
+              cloneUrl: 'http://localhost:3002/2026f-cs301-01/lab1-stu1.git',
+              commitSha: 'abcdef1234567',
+              branch: 'main',
+              timeoutSec: 5,
+              maxScore: 100,
+              latePenaltyPercent: 10,
+              teacherTestFiles: [{ path: 'test.js', content: 'module.exports = () => {};\n' }],
+            },
+          } as unknown as Job<never>),
+        ).rejects.toThrow();
+
+        // Verify RUNNING then SYSTEM_ERROR states and zero leaked secret token
+        expect(updateAttemptMock).toHaveBeenCalledWith({
+          where: { id: attemptId },
+          data: { autogradeStatus: AutogradeStatus.RUNNING },
+        });
+        const lastCallArg = updateAttemptMock.mock.calls[1]?.[0] as {
+          data: { autogradeStatus: string; autogradeLogJson: { systemError: string } };
+        };
+        expect(lastCallArg.data.autogradeStatus).toBe(AutogradeStatus.SYSTEM_ERROR);
+        expect(lastCallArg.data.autogradeLogJson.systemError).not.toContain('super_secret_token_999');
+      } finally {
+        if (savedMode === undefined) {
+          delete process.env.AUTOGRADE_SANDBOX_MODE;
+        } else {
+          process.env.AUTOGRADE_SANDBOX_MODE = savedMode;
+        }
+        if (savedAllow === undefined) {
+          delete process.env.ALLOW_IN_PROCESS_AUTOGRADE_SANDBOX;
+        } else {
+          process.env.ALLOW_IN_PROCESS_AUTOGRADE_SANDBOX = savedAllow;
+        }
+      }
     });
   });
 
@@ -170,7 +189,10 @@ describe('GiteaAutogradeProcessor, TelemetryRollupProcessor & WorkerHealthServic
       expect(report.status).toBe('degraded');
       expect(report.checks.database).toBe('down');
       expect(report.checks.redis).toBe('down');
-      expect(report.queues).toHaveLength(5);
+      expect(report.autogradeEnabled).toBe(false);
+      expect(report.activeQueues).toHaveLength(4);
+      expect(report.disabledQueues).toEqual(['gitea-autograde']);
+      expect(report.queues).toHaveLength(4);
     });
   });
 });

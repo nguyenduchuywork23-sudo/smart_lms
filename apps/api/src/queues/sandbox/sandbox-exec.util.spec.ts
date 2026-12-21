@@ -3,13 +3,21 @@ import * as os from 'os';
 import * as path from 'path';
 import {
   applyTeacherTestOverlay,
+  applyTeacherTestOverlayWithHashes,
   resolveSandboxTestCommand,
+  resolveTrustedTeacherTestEntrypoint,
+  verifyTrustedTeacherOverlayIntegrity,
 } from '../processors/gitea-autograde.processor';
 import {
+  assertAutogradeSandboxAllowed,
+  buildIsolatedContainerRunArgs,
   buildSanitizedSandboxEnv,
   buildStudentNodeSandboxArgs,
   FORBIDDEN_SECRET_ENV_KEYS,
+  parseTrustedHarnessVerdict,
+  rejectWorkspaceSymlinksAndHardlinks,
   runSandboxedCommand,
+  TRUSTED_HARNESS_VERDICT_PREFIX,
   withIsolatedSandboxDir,
 } from './sandbox-exec.util';
 
@@ -328,4 +336,188 @@ describe('sandbox-exec.util (Constraint #5 Strict Environment Scrubbing & Resour
       expect(res.exitCode).not.toBe(0);
     }, 'heap-bomb-cap');
   }, 20_000);
+
+  it('enforces fail-closed OS/container isolation policy and refuses in-process execution in production', () => {
+    expect(() =>
+      assertAutogradeSandboxAllowed({
+        NODE_ENV: 'production',
+        AUTOGRADE_SANDBOX_MODE: 'disabled',
+      }),
+    ).toThrow(/AUTOGRADE_SANDBOX_DISABLED/i);
+
+    expect(() =>
+      assertAutogradeSandboxAllowed({
+        NODE_ENV: 'production',
+        AUTOGRADE_SANDBOX_MODE: 'in-process-dev',
+        ALLOW_IN_PROCESS_AUTOGRADE_SANDBOX: 'true',
+      }),
+    ).toThrow(/OS_ISOLATION_REQUIRED/i);
+
+    expect(() =>
+      assertAutogradeSandboxAllowed({
+        NODE_ENV: 'test',
+        AUTOGRADE_SANDBOX_MODE: 'in-process-dev',
+      }),
+    ).toThrow(/ALLOW_IN_PROCESS_AUTOGRADE_SANDBOX=true/i);
+
+    expect(
+      assertAutogradeSandboxAllowed({
+        NODE_ENV: 'test',
+        AUTOGRADE_SANDBOX_MODE: 'in-process-dev',
+        ALLOW_IN_PROCESS_AUTOGRADE_SANDBOX: 'true',
+      }),
+    ).toBe('in-process-dev');
+
+    expect(() =>
+      assertAutogradeSandboxAllowed({
+        NODE_ENV: 'production',
+        AUTOGRADE_SANDBOX_MODE: 'external-runner',
+      }),
+    ).toThrow(/AUTOGRADE_RUNNER_URL/i);
+
+    const containerArgs = buildIsolatedContainerRunArgs({
+      workDir: '/tmp/student-work',
+      nodeArgs: ['--max-old-space-size=128', 'harness.cjs'],
+      memoryMb: 192,
+      pidsLimit: 64,
+      cpus: '0.50',
+    });
+    expect(containerArgs).toContain('--network=none');
+    expect(containerArgs).toContain('--ipc=none');
+    expect(containerArgs).toContain('--read-only');
+    expect(containerArgs).toContain('--cap-drop=ALL');
+    expect(containerArgs).toContain('65534:65534');
+    expect(containerArgs).toContain('no-new-privileges:true');
+    expect(containerArgs).toContain('192m');
+    expect(containerArgs).toContain('64');
+    expect(containerArgs.join(' ')).not.toMatch(
+      /DATABASE_URL|REDIS_PASSWORD|GITEA_ADMIN_TOKEN|MINIO_SECRET_KEY/i,
+    );
+  });
+
+  it('rejects bare exitCode=0, spoofed AUTOGRADE_SCORE stdout, duplicate verdicts, and mismatched teacher test files', () => {
+    const nonce = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+
+    const bareExitZero = parseTrustedHarnessVerdict({
+      stdout: 'AUTOGRADE_SCORE: 100\npassed!\n',
+      exitCode: 0,
+      timedOut: false,
+      expectedNonce: nonce,
+      expectedTeacherTestFile: 'test.js',
+      maxScore: 100,
+    });
+    expect(bareExitZero.verified).toBe(false);
+    expect(bareExitZero.passed).toBe(false);
+    expect(bareExitZero.score).toBe(0);
+    expect(bareExitZero.failureReason).toBe('MISSING_TRUSTED_VERDICT');
+
+    const validLine = `${TRUSTED_HARNESS_VERDICT_PREFIX}${JSON.stringify({
+      nonce,
+      teacherTestFile: 'test.js',
+      passed: true,
+      score: 85,
+      totalAssertions: 5,
+      passedAssertions: 4,
+    })}`;
+    const dupVerdict = parseTrustedHarnessVerdict({
+      stdout: `${validLine}\n${validLine}\n`,
+      exitCode: 0,
+      timedOut: false,
+      expectedNonce: nonce,
+      expectedTeacherTestFile: 'test.js',
+      maxScore: 100,
+    });
+    expect(dupVerdict.verified).toBe(false);
+    expect(dupVerdict.failureReason).toBe('DUPLICATE_VERDICT_TAMPERING');
+
+    const wrongFileVerdict = parseTrustedHarnessVerdict({
+      stdout: `${TRUSTED_HARNESS_VERDICT_PREFIX}${JSON.stringify({
+        nonce,
+        teacherTestFile: 'fake.js',
+        passed: true,
+        score: 100,
+      })}\n`,
+      exitCode: 0,
+      timedOut: false,
+      expectedNonce: nonce,
+      expectedTeacherTestFile: 'test.js',
+      maxScore: 100,
+    });
+    expect(wrongFileVerdict.verified).toBe(false);
+    expect(wrongFileVerdict.failureReason).toBe('TEACHER_TEST_FILE_MISMATCH');
+
+    const validVerdict = parseTrustedHarnessVerdict({
+      stdout: `AUTOGRADE_SCORE: 999\n${validLine}\n`,
+      exitCode: 0,
+      timedOut: false,
+      expectedNonce: nonce,
+      expectedTeacherTestFile: 'test.js',
+      maxScore: 100,
+    });
+    expect(validVerdict).toEqual({
+      verified: true,
+      passed: true,
+      score: 85,
+      totalAssertions: 5,
+      passedAssertions: 4,
+      failureReason: undefined,
+    });
+  });
+
+  it('blocks missing teacherTestFiles, untrusted student entrypoints, symlinks/hardlinks, and post-overlay tampering', async () => {
+    await withIsolatedSandboxDir(async (workDir) => {
+      await fs.writeFile(path.join(workDir, 'student.js'), 'process.exit(0);\n', 'utf8');
+
+      await expect(
+        resolveTrustedTeacherTestEntrypoint(workDir, ['npm', 'test'], []),
+      ).rejects.toThrow(/TRUSTED_TEACHER_TESTS_REQUIRED/i);
+
+      const overlay = await applyTeacherTestOverlayWithHashes(workDir, [
+        { path: 'test.js', content: 'module.exports = () => {};\n' },
+      ]);
+
+      await expect(
+        resolveTrustedTeacherTestEntrypoint(
+          workDir,
+          ['node', 'student.js'],
+          overlay.relativePaths,
+        ),
+      ).rejects.toThrow(/UNTRUSTED_TEST_ENTRYPOINT/i);
+
+      // Tamper detection on SHA-256 verification
+      await fs.chmod(path.join(workDir, 'test.js'), 0o644);
+      await fs.writeFile(path.join(workDir, 'test.js'), '// tampered\n', 'utf8');
+      await expect(
+        verifyTrustedTeacherOverlayIntegrity(workDir, overlay.fileSha256ByPath),
+      ).rejects.toThrow(/TEACHER_TEST_TAMPERED/i);
+
+      // Hardlink rejection in student workspace
+      const hardlinkTarget = path.join(workDir, 'hardlinked.js');
+      await fs.link(path.join(workDir, 'student.js'), hardlinkTarget);
+      await expect(rejectWorkspaceSymlinksAndHardlinks(workDir)).rejects.toThrow(
+        /HARDLINK_FORBIDDEN/i,
+      );
+      await fs.rm(hardlinkTarget, { force: true });
+
+      // Symlink rejection in workspace & intermediate parent directory (where OS allows symlinks)
+      let symlinkCreated = false;
+      const symDir = path.join(workDir, 'linked-tests');
+      try {
+        await fs.symlink(os.tmpdir(), symDir, process.platform === 'win32' ? 'junction' : 'dir');
+        symlinkCreated = true;
+      } catch {
+        // Windows without Developer Mode may disallow symlink creation
+      }
+      if (symlinkCreated) {
+        await expect(rejectWorkspaceSymlinksAndHardlinks(workDir)).rejects.toThrow(
+          /SYMLINK_FORBIDDEN/i,
+        );
+        await expect(
+          applyTeacherTestOverlayWithHashes(workDir, [
+            { path: 'linked-tests/test.js', content: 'console.log(1);\n' },
+          ]),
+        ).rejects.toThrow(/SYMLINK_TRAVERSAL_BLOCKED/i);
+      }
+    }, 'trusted-overlay-hardening');
+  });
 });

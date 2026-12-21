@@ -57,24 +57,50 @@ Tài liệu này mô tả kiến trúc triển khai tự động (**Continuous D
 ### 1.8. Bộ Kiểm Thử Hồi Quy Tự Động 18 Kịch Bản (`docker/aws/tests/test-deploy-rollback.sh`)
 Chạy tự động trên mọi lượt `push` / `pull_request` trong GitHub Actions CI, bao phủ toàn bộ 18 kịch bản: happy-path deploy + kiểm tra không rò rỉ canary/credential (Case 1), HTTP `502` verified rollback (Case 2), low-disk gate (Case 3), failed `prisma migrate deploy` không restart container sống (Case 4), SSM JSON schema/regex (Case 5), cổng `[SSM-FATAL]` chặn nhánh chưa merge `origin/main` (Case 6), `NOT NULL` & dirty `_prisma_migrations` (Case 7), `die()` trong hàm con + `SIGTERM` + `SIGKILL` `--recover-interrupted` & startup auto-recovery (Case 8), lỗi `psql` fail-closed (Case 9), bộ lexer SQL comment/optional-`COLUMN`/`git mv` rename & EC2 migration gate (Case 10), lỗi `pg_dump` trước khi arm & lỗi hậu kiểm rollback `ROLLBACK_INCOMPLETE` (Case 11), lỗi `pg_dump` đứt giữa dòng không để lại file rác & chặn nhầm DB `gitea_db` (Case 12), chặn dirty working tree & deploy lùi `V2 -> V1` (Case 13), kiểm toán phân cấp timeout `180 + 2400 < 2880 < 3480` + `AWS_MAX_ATTEMPTS=1` + bộ lọc hợp lệ của `list-commands` (Case 14), khôi phục lỗi xoay tag `:previous` dở dang giữa chừng (Case 15), chặn `DROP SCHEMA`, khối PL/pgSQL `DO` / `EXECUTE` động & giả mạo marker `-- expand-contract-approved` bên trong string/comment (Case 16), kiểm thử thực thi hành vi cổng chặn `aws ssm list-commands` trích xuất trực tiếp từ `ci-cd.yml` với mock AWS CLI nghiêm ngặt (Case 17), và kiểm thử bật/tắt BullMQ Worker tùy chọn (`DEPLOY_ENABLE_WORKER=false|true`) kèm xác thực `:4001/worker/health` & khôi phục/dừng `smart_lms_worker` nguyên vẹn khi rollback (Case 18).
 
-### 1.9. BullMQ Worker & Auto-Grader Sandbox Tùy Chọn (`EnableWorker=false` Mặc Định) + `inspect-worker-queues.sh`
-- **An toàn mặc định 100% (`EnableWorker=false`)**: Cả `ssm-deploy-document.json`, `deploy-ec2.sh`, lẫn `.github/workflows/ci-cd.yml` đều giữ `EnableWorker=false` làm giá trị mặc định, bảo đảm các lượt deploy thường ngày **không bao giờ tự ý bật `smart_lms_worker`** khi chưa được quản trị viên phê duyệt.
-- **Cô lập bảo mật & tài nguyên cho `t3.small` (2 GB RAM + 2 GB Swap)**: Container `smart_lms_worker` chạy dưới user không đặc quyền `10001:10001` (`lmsworker`), `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `pids_limit: 96`, `mem_limit: 384m` (`memswap_limit: 640m`), `cpus: 0.75`, `NODE_OPTIONS=--max-old-space-size=256`, `tmpfs` cô lập (`/tmp` `noexec,32m` + `/tmp/autograde-work` `128m`), và Node.js 22 `--permission` + `--require sandbox-preload.cjs` chặn 100% truy cập mạng/IMDSv2/tiến trình cha trong tiến trình chấm bài của sinh viên (~47 MiB RSS thực tế khi chạy nền).
-- **Kiểm tra & xả backlog Redis trước khi bật worker trên Production**: Trước khi bật `AWS_ENABLE_WORKER=true` lần đầu trên EC2, chạy `bash docker/aws/inspect-worker-queues.sh --status` để kiểm tra số job `WAIT`/`DELAYED`/`ACTIVE` tồn đọng trên 5 hàng đợi BullMQ (Redis DB 1) mà không lộ `REDIS_PASSWORD`; có thể tạm dừng toàn bộ (`--pause-all`) hoặc xả sạch backlog cũ (`--drain-waiting --confirm`) để tránh bão CPU/RAM khi khởi động.
+### 1.9. BullMQ Worker, Cô lập Tầng OS/Container & Tách Riêng `gitea-autograde` (`EnableWorker=false`, `EnableGiteaAutograde=false` Mặc Định)
+- **An toàn mặc định 100%**: Cả `ssm-deploy-document.json`, `deploy-ec2.sh`, `docker-compose.yml`, lẫn `.github/workflows/ci-cd.yml` đều giữ `EnableWorker=false` và `EnableGiteaAutograde=false` làm mặc định.
+- **Tách riêng 4 hàng đợi nghiệp vụ khỏi `gitea-autograde`**:
+  - `QueuesWorkerModule.register()` chỉ đăng ký `GiteaAutogradeProcessor` khi `ENABLE_GITEA_AUTOGRADE=true` **VÀ** `AUTOGRADE_SANDBOX_MODE` được cấu hình rõ (trong `NODE_ENV=production`, chế độ `in-process-dev` bị từ chối cứng bằng `OS_ISOLATION_REQUIRED` vì Node `--permission` và preload chỉ là defense-in-depth, không thay thế ranh giới OS/container không credentials).
+  - Do đó có thể bật an toàn **4 hàng đợi nghiệp vụ tin cậy** (`submission-integrity`, `curriculum-unlock`, `telemetry-rollup`, `academic-workflows`) với `EnableWorker=true, EnableGiteaAutograde=false`, trong khi `gitea-autograde` giữ tắt độc lập (job vẫn nằm nguyên an toàn trong Redis, không mất bài nộp) cho tới khi có dedicated OS/container runner (`--network=none`, zero credentials).
+- **Quản lý hàng đợi hoàn toàn qua BullMQ API chính thức (`docker/aws/inspect-worker-queues.sh`)**:
+  - Thực thi `node dist/queues/inspect-queues.cli.js` trực tiếp bên trong container `smart_lms_api`: **không thao tác raw Redis key**, **không có `--drain-waiting` xóa toàn bộ queue**, **không đọc/truyền `REDIS_PASSWORD` qua CLI args hay `/proc/1/cmdline`**.
+  - Các lệnh hợp lệ: `--status`, `--pause --queue <name>`, `--pause-all`, `--resume --queue <name>`, `--resume-business`, `--resume-all`, `--remove-job --queue <name> --job-id <id> --confirm`, `--clean-completed --queue <name> [--older-than-ms <ms>]`.
+- **An toàn rollout/rollback Worker**: `deploy-ec2.sh` pause queues qua BullMQ API trước khi thay thế/dừng `smart_lms_worker`, kiểm tra cả image ID lẫn label `com.docker.compose.project` khớp `EXPECTED_COMPOSE_PROJECT` (`smartlms`), đối chiếu `autogradeEnabled` trên `:4001/worker/health`, và chỉ resume lại 4 queue nghiệp vụ (`--resume-business`, giữ `gitea-autograde` paused) nếu `DEPLOY_ENABLE_GITEA_AUTOGRADE=false`.
 
 ---
 
-## 2. Hướng dẫn Thiết lập AWS SSM & IAM OIDC tại `ap-southeast-2` (Sydney)
+## 2. Hướng dẫn Thiết lập & Nâng Cấp AWS SSM Document (`v1 -> v2`) tại `ap-southeast-2` (Sydney)
 
-### Bước 1: Đăng ký (hoặc Cập nhật) Custom SSM Document `SmartLMS-Production-Deploy` tại `ap-southeast-2`
+### Bước 1: Nâng cấp Custom SSM Document `SmartLMS-Production-Deploy` từ `v1` lên `v2`
+*(Chỉ dùng `create-document` khi đăng ký lần đầu; khi đã có bản `v1` trên AWS thì chạy `update-document` để thêm các tham số `EnableWorker`, `EnableGiteaAutograde`, `WorkerImageDigest`)*:
 
 ```bash
-aws ssm create-document \
+# 1. Cập nhật phiên bản mới (v2) từ repo
+aws ssm update-document \
   --region ap-southeast-2 \
   --name "SmartLMS-Production-Deploy" \
-  --document-type "Command" \
-  --document-format "JSON" \
-  --content file://docker/aws/ssm-deploy-document.json
+  --content file://docker/aws/ssm-deploy-document.json \
+  --document-version '$LATEST'
+
+# 2. Kiểm tra danh sách tham số trên bản mới nhất (phải đủ CommitSha, ImageStrategy, ApiImageDigest, WebImageDigest, EnableWorker, EnableGiteaAutograde, WorkerImageDigest)
+LATEST_VER="$(aws ssm describe-document \
+  --region ap-southeast-2 \
+  --name "SmartLMS-Production-Deploy" \
+  --query 'Document.LatestVersion' --output text)"
+aws ssm describe-document \
+  --region ap-southeast-2 \
+  --name "SmartLMS-Production-Deploy" \
+  --document-version "${LATEST_VER}" \
+  --query 'Document.Parameters[].Name'
+
+# 3. Chuyển default version sang v2
+aws ssm update-document-default-version \
+  --region ap-southeast-2 \
+  --name "SmartLMS-Production-Deploy" \
+  --document-version "${LATEST_VER}"
+
+# (Rollback về v1 nếu cần)
+# aws ssm update-document-default-version --region ap-southeast-2 --name "SmartLMS-Production-Deploy" --document-version 1
 ```
 
 ### Bước 2: Tạo GitHub OIDC Provider & Least-Privilege IAM Role (Khớp Immutable OIDC `sub`)

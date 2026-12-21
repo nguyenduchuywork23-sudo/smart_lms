@@ -214,6 +214,13 @@ case "\${subcmd}" in
           *) echo "" ;;
         esac
         ;;
+      *'com.docker.compose.project'*)
+        case "\${target}" in
+          smart_lms_api) echo "\${MOCK_API_COMPOSE_PROJECT:-smartlms}" ;;
+          smart_lms_worker) echo "\${MOCK_WORKER_COMPOSE_PROJECT:-smartlms}" ;;
+          *) echo "smartlms" ;;
+        esac
+        ;;
     esac
     ;;
   exec)
@@ -431,7 +438,7 @@ case "\${cmd}" in
       if [[ "\${FAIL_NEW_WORKER_HEALTH:-0}" == "1" && "\${cur_worker}" == "sha256:dddd999999999999999999999999999999999999999999999999999999999999" ]]; then
         echo '{"status":"degraded"}' > "${fx}/state/worker_health_body"
       else
-        echo '{"status":"ok"}' > "${fx}/state/worker_health_body"
+        echo "{\"status\":\"ok\",\"autogradeEnabled\":\${ENABLE_GITEA_AUTOGRADE:-false}}" > "${fx}/state/worker_health_body"
       fi
     fi
     ;;
@@ -707,7 +714,7 @@ assert.equal(doc.schemaVersion, '2.2', 'SSM document must use schemaVersion 2.2'
 const params = doc.parameters;
 assert.deepEqual(
   Object.keys(params).sort(),
-  ['ApiImageDigest', 'CommitSha', 'EnableWorker', 'ImageStrategy', 'WebImageDigest', 'WorkerImageDigest'],
+  ['ApiImageDigest', 'CommitSha', 'EnableGiteaAutograde', 'EnableWorker', 'ImageStrategy', 'WebImageDigest', 'WorkerImageDigest'],
 );
 
 const shaRe = new RegExp(params.CommitSha.allowedPattern);
@@ -719,6 +726,8 @@ assert.deepEqual(params.ImageStrategy.allowedValues, ['build', 'ghcr']);
 assert.equal(params.ImageStrategy.default, 'build');
 assert.deepEqual(params.EnableWorker.allowedValues, ['false', 'true']);
 assert.equal(params.EnableWorker.default, 'false');
+assert.deepEqual(params.EnableGiteaAutograde.allowedValues, ['false', 'true']);
+assert.equal(params.EnableGiteaAutograde.default, 'false');
 
 const digestRe = new RegExp(params.ApiImageDigest.allowedPattern);
 assert.equal(digestRe.test(''), true);
@@ -1688,7 +1697,7 @@ if ! run_deploy_in_fixture "${FX18A}" "${NEW18A}" DEPLOY_ENABLE_WORKER="false"; 
   exit 1
 fi
 assert_eq "false" "$(cat "${FX18A}/state/worker_running")" "Case 18a: DEPLOY_ENABLE_WORKER=false stops smart_lms_worker"
-assert_contains "${FX18A}/state/deploy.out" "Verified BullMQ Auto-Grader 'worker' remains stopped" "Case 18a: verified worker stopped log"
+assert_contains "${FX18A}/state/deploy.out" "Verified BullMQ 'worker' remains stopped" "Case 18a: verified worker stopped log"
 
 # 18b: DEPLOY_ENABLE_WORKER=true builds with COMPOSE_PROFILES=autograde-disabled, starts worker, and verifies :4001/worker/health
 create_case_fixture "case18_worker_on"
@@ -1725,120 +1734,68 @@ assert_eq "sha256:33333333333333333333333333333333333333333333333333333333333333
 assert_contains "${FX18C}/state/images.db" "smartlms-rollback/worker:previous=sha256:0000333300003333000033330000333300003333000033330000333300003333" "Case 18c: worker:previous tag restored from :n-2"
 assert_contains "${FX18C}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 18c: verified rollback logged [ROLLBACK_VERIFIED_OK]"
 
-# 18d: Behavioural test of inspect-worker-queues.sh (--status, --pause-all, --resume-all, --drain-waiting --confirm)
+# 18d: Behavioural test of official BullMQ inspect-worker-queues.sh wrapper (zero raw Redis, zero --drain-waiting, zero password leak)
 FX18D="${SUITES_TMP}/case18_queues"
 mkdir -p "${FX18D}/state" "${FX18D}/config" "${FX18D}/bin"
-REDIS_SECRET_18D="redis_canary_secret_$(date +%s)_$$"
-cat > "${FX18D}/config/production.env" <<EOF
-REDIS_PASSWORD=${REDIS_SECRET_18D}
-EOF
-chmod 600 "${FX18D}/config/production.env"
 
 cat > "${FX18D}/bin/mock-docker.sh" <<'EOF'
 #!/usr/bin/env bash
-if [[ "${1:-}" == "inspect" ]]; then
-  echo "exited"
-  exit 0
-fi
-exit 0
+echo "docker $*"
 EOF
 chmod +x "${FX18D}/bin/mock-docker.sh"
-
-# Stateful Node-backed mock redis-cli inside compose.sh exec
-cat > "${FX18D}/mock-redis-eval.js" <<'NODE_REDIS'
-const fs = require('node:fs');
-const dbFile = process.argv[2];
-const script = process.argv[3];
-
-let state = { paused: {}, wait: { 'gitea-autograde': ['101', '102'], 'submission-integrity': ['201'] }, pausedList: {} };
-if (fs.existsSync(dbFile)) {
-  state = JSON.parse(fs.readFileSync(dbFile, 'utf8'));
-}
-const queues = ['gitea-autograde', 'submission-integrity', 'curriculum-unlock', 'telemetry-rollup', 'academic-workflows'];
-
-if (script.includes('HSET') && script.includes('meta paused 1')) {
-  for (const q of queues) {
-    if (script.includes(`:${q}:`)) {
-      state.paused[q] = '1';
-      state.pausedList[q] = [...(state.wait[q] || []), ...(state.pausedList[q] || [])];
-      state.wait[q] = [];
-    }
-  }
-  fs.writeFileSync(dbFile, JSON.stringify(state));
-  process.exit(0);
-}
-if (script.includes('HDEL') && script.includes('meta paused')) {
-  for (const q of queues) {
-    if (script.includes(`:${q}:`)) {
-      delete state.paused[q];
-      state.wait[q] = [...(state.pausedList[q] || []), ...(state.wait[q] || [])];
-      state.pausedList[q] = [];
-    }
-  }
-  fs.writeFileSync(dbFile, JSON.stringify(state));
-  process.exit(0);
-}
-if (script.includes('removed=0')) {
-  let count = 0;
-  for (const q of queues) {
-    if (script.includes(`:${q}:`)) {
-      count += (state.wait[q] || []).length + (state.pausedList[q] || []).length;
-      state.wait[q] = [];
-      state.pausedList[q] = [];
-    }
-  }
-  fs.writeFileSync(dbFile, JSON.stringify(state));
-  process.stdout.write(String(count) + '\n');
-  process.exit(0);
-}
-for (const q of queues) {
-  if (script.includes(`:${q}:wait`)) {
-    const w = (state.wait[q] || []).length + (state.pausedList[q] || []).length;
-    const isP = state.paused[q] === '1' ? 'yes' : 'no';
-    const ts = w > 0 ? '1766000000000' : '';
-    process.stdout.write(`${isP}|${w}|0|0|0|5|1|${ts}\n`);
-    process.exit(0);
-  }
-}
-NODE_REDIS
 
 cat > "${FX18D}/config/compose.sh" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-sh_script="\${!#}"
-node "$(to_node_path "${FX18D}/mock-redis-eval.js")" "$(to_node_path "${FX18D}/state/redis.json")" "\${sh_script}"
+echo "compose \$*" >> "${FX18D}/state/compose_calls.log"
+echo "=== Smart LMS BullMQ Queue Snapshot (API=BullMQ, Redis DB=1, prefix=bull) ==="
+echo "TOTALS: wait=3 | active=0 | delayed=0 | failed=0"
 EOF
 chmod 700 "${FX18D}/config/compose.sh"
 
-# Without --confirm, --drain-waiting MUST fail closed
+# --drain-waiting MUST ALWAYS be rejected (even with --confirm) to protect student submissions
 if env SMARTLMS_TEST_MODE="1" SMARTLMS_DOCKER_CMD="${FX18D}/bin/mock-docker.sh" \
-  COMPOSE_WRAPPER="${FX18D}/config/compose.sh" PROD_ENV_FILE="${FX18D}/config/production.env" \
-  bash "${INSPECT_QUEUES_SCRIPT}" --drain-waiting > "${FX18D}/unconfirmed.out" 2>&1; then
-  echo "[TEST FAIL] Case 18d: --drain-waiting without --confirm must exit non-zero!" >&2
+  COMPOSE_WRAPPER="${FX18D}/config/compose.sh" \
+  bash "${INSPECT_QUEUES_SCRIPT}" --drain-waiting --confirm > "${FX18D}/drain_blocked.out" 2>&1; then
+  echo "[TEST FAIL] Case 18d: --drain-waiting must be rejected even with --confirm!" >&2
   exit 1
 fi
+assert_contains "${FX18D}/drain_blocked.out" "Bulk queue draining (--drain-waiting) is disabled" "Case 18d: refuses bulk queue draining"
 
 env SMARTLMS_TEST_MODE="1" SMARTLMS_DOCKER_CMD="${FX18D}/bin/mock-docker.sh" \
-  COMPOSE_WRAPPER="${FX18D}/config/compose.sh" PROD_ENV_FILE="${FX18D}/config/production.env" \
+  COMPOSE_WRAPPER="${FX18D}/config/compose.sh" \
   bash "${INSPECT_QUEUES_SCRIPT}" --status > "${FX18D}/status1.out" 2>&1
-assert_contains "${FX18D}/status1.out" "TOTALS: wait=3" "Case 18d: reports initial waiting job count across queues"
-assert_not_contains "${FX18D}/status1.out" "${REDIS_SECRET_18D}" "Case 18d: REDIS_PASSWORD never leaks into output"
+assert_contains "${FX18D}/status1.out" "API=BullMQ" "Case 18d: delegates to official BullMQ API CLI"
+assert_contains "${FX18D}/state/compose_calls.log" "exec -T api node dist/queues/inspect-queues.cli.js --status" "Case 18d: invokes inspect-queues.cli.js inside api container"
+assert_not_contains "${FX18D}/state/compose_calls.log" "REDIS_PASSWORD" "Case 18d: never passes REDIS_PASSWORD on CLI args"
+assert_not_contains "${FX18D}/state/compose_calls.log" "redis-cli" "Case 18d: zero raw redis-cli invocations"
 
-env SMARTLMS_TEST_MODE="1" SMARTLMS_DOCKER_CMD="${FX18D}/bin/mock-docker.sh" \
-  COMPOSE_WRAPPER="${FX18D}/config/compose.sh" PROD_ENV_FILE="${FX18D}/config/production.env" \
-  bash "${INSPECT_QUEUES_SCRIPT}" --pause-all > "${FX18D}/pause.out" 2>&1
-assert_contains "${FX18D}/pause.out" "Paused all 5 BullMQ queues" "Case 18d: pauses all 5 queues"
+# 18e: Compose project mismatch rejected pre-flight
+create_case_fixture "case18_project_mismatch"
+FX18E="${SUITES_TMP}/case18_project_mismatch"
+NEW18E="$(cat "${FX18E}/state/new_commit")"
+if run_deploy_in_fixture "${FX18E}" "${NEW18E}" MOCK_API_COMPOSE_PROJECT="wrong-project"; then
+  echo "[TEST FAIL] Case 18e: expected deploy to reject Compose project mismatch!" >&2
+  exit 1
+fi
+assert_contains "${FX18E}/state/deploy.out" "[PREFLIGHT: COMPOSE_PROJECT_MISMATCH]" "Case 18e: rejects mismatched Compose project label"
 
-env SMARTLMS_TEST_MODE="1" SMARTLMS_DOCKER_CMD="${FX18D}/bin/mock-docker.sh" \
-  COMPOSE_WRAPPER="${FX18D}/config/compose.sh" PROD_ENV_FILE="${FX18D}/config/production.env" \
-  bash "${INSPECT_QUEUES_SCRIPT}" --resume-all > "${FX18D}/resume.out" 2>&1
-assert_contains "${FX18D}/resume.out" "Resumed all 5 BullMQ queues" "Case 18d: resumes all 5 queues"
-
-env SMARTLMS_TEST_MODE="1" SMARTLMS_DOCKER_CMD="${FX18D}/bin/mock-docker.sh" \
-  COMPOSE_WRAPPER="${FX18D}/config/compose.sh" PROD_ENV_FILE="${FX18D}/config/production.env" \
-  bash "${INSPECT_QUEUES_SCRIPT}" --drain-waiting --confirm > "${FX18D}/drain.out" 2>&1
-assert_contains "${FX18D}/drain.out" "Drained 3 waiting/paused/prioritized/delayed job(s)" "Case 18d: drains waiting backlog with --confirm"
-assert_contains "${FX18D}/drain.out" "TOTALS: wait=0" "Case 18d: post-drain wait total is 0"
+# 18f: Worker rollout pauses queues BEFORE stopping/updating worker and keeps gitea-autograde paused when DEPLOY_ENABLE_GITEA_AUTOGRADE=false
+create_case_fixture "case18_business_only"
+FX18F="${SUITES_TMP}/case18_business_only"
+NEW18F="$(cat "${FX18F}/state/new_commit")"
+echo "true" > "${FX18F}/state/worker_running"
+echo "sha256:3333333333333333333333333333333333333333333333333333333333333333" > "${FX18F}/state/running_worker_id"
+printf 'smart_lms-worker=sha256:3333333333333333333333333333333333333333333333333333333333333333\n' >> "${FX18F}/state/images.db"
+echo '{"status":"ok","autogradeEnabled":false}' > "${FX18F}/state/worker_health_body"
+if ! run_deploy_in_fixture "${FX18F}" "${NEW18F}" DEPLOY_ENABLE_WORKER="true" DEPLOY_ENABLE_GITEA_AUTOGRADE="false"; then
+  echo "[TEST FAIL] Case 18f: business-only worker rollout failed!" >&2
+  cat "${FX18F}/state/deploy.out" >&2 || true
+  exit 1
+fi
+assert_contains "${FX18F}/state/compose_calls.log" "inspect-queues.cli.js --pause-all" "Case 18f: pauses queues via BullMQ API before worker update"
+assert_contains "${FX18F}/state/compose_calls.log" "inspect-queues.cli.js --resume-business" "Case 18f: resumes 4 business queues only"
+assert_contains "${FX18F}/state/compose_calls.log" "inspect-queues.cli.js --pause --queue gitea-autograde" "Case 18f: keeps gitea-autograde explicitly paused"
 echo "  -> Case 18 PASSED"
 
 echo ""

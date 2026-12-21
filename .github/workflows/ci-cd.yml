@@ -22,7 +22,15 @@ on:
           - build
           - ghcr
       enable_worker:
-        description: 'Enable hardened BullMQ Auto-Grader worker on EC2 (false = default stopped, true = build/pull, start & health-check smart_lms_worker)'
+        description: 'Enable BullMQ worker on EC2 for trusted business queues (false = default stopped, true = start & health-check smart_lms_worker)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      enable_gitea_autograde:
+        description: 'Independently enable untrusted gitea-autograde queue (false = default disabled; keep false until OS-level runner is ready)'
         required: false
         default: 'false'
         type: choice
@@ -435,6 +443,7 @@ jobs:
           DEPLOY_SHA: ${{ github.sha }}
           STRATEGY: ${{ inputs.image_strategy || vars.AWS_IMAGE_STRATEGY || 'build' }}
           ENABLE_WORKER: ${{ inputs.enable_worker || vars.AWS_ENABLE_WORKER || 'false' }}
+          ENABLE_GITEA_AUTOGRADE: ${{ inputs.enable_gitea_autograde || vars.AWS_ENABLE_GITEA_AUTOGRADE || 'false' }}
           RAW_API_DIGEST: ${{ needs.docker-build-verify.outputs.api_image_digest }}
           RAW_WORKER_DIGEST: ${{ needs.docker-build-verify.outputs.worker_image_digest }}
           RAW_WEB_DIGEST: ${{ needs.docker-build-verify.outputs.web_image_digest }}
@@ -491,6 +500,10 @@ jobs:
             echo "::error::Invalid ENABLE_WORKER='${ENABLE_WORKER}' (expected 'false' or 'true')."
             exit 1
           fi
+          if [ "${ENABLE_GITEA_AUTOGRADE}" != "false" ] && [ "${ENABLE_GITEA_AUTOGRADE}" != "true" ]; then
+            echo "::error::Invalid ENABLE_GITEA_AUTOGRADE='${ENABLE_GITEA_AUTOGRADE}' (expected 'false' or 'true')."
+            exit 1
+          fi
 
           API_DIGEST=""
           WORKER_DIGEST=""
@@ -513,6 +526,7 @@ jobs:
             --arg api_digest "${API_DIGEST}" \
             --arg web_digest "${WEB_DIGEST}" \
             --arg enable_worker "${ENABLE_WORKER}" \
+            --arg enable_autograde "${ENABLE_GITEA_AUTOGRADE}" \
             --arg worker_digest "${WORKER_DIGEST}" \
             '{
               CommitSha: [$sha],
@@ -520,6 +534,7 @@ jobs:
               ApiImageDigest: [$api_digest],
               WebImageDigest: [$web_digest],
               EnableWorker: [$enable_worker],
+              EnableGiteaAutograde: [$enable_autograde],
               WorkerImageDigest: [$worker_digest]
             }')"
 
