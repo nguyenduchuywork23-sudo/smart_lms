@@ -21,6 +21,7 @@ import {
 } from '@smart-lms/shared';
 import type { ApiSchemas } from '@smart-lms/shared/generated';
 import { apiClientRequest, ClientApiError, getPublicApiBaseUrl } from '@/lib/api-client';
+import { clearEphemeralGitTokens } from '@/lib/ephemeral-git-tokens';
 import { getRoleDefaultPath } from '@/lib/auth-edge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -52,6 +53,7 @@ export function LoginForm({ publicStatus }: LoginFormProps): React.ReactElement 
 
   const onSubmit = async (values: LoginInput): Promise<void> => {
     setServerError(null);
+    clearEphemeralGitTokens();
     try {
       const result = await apiClientRequest<ApiSchemas['AuthTokenResponseDto']>(
         '/auth/login',

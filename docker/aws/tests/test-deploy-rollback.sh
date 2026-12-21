@@ -139,6 +139,9 @@ smartlms-rollback/web:previous=sha256:000022220000222200002222000022220000222200
 EOF
   echo "sha256:1111111111111111111111111111111111111111111111111111111111111111" > "${fx}/state/running_api_id"
   echo "sha256:2222222222222222222222222222222222222222222222222222222222222222" > "${fx}/state/running_web_id"
+  echo "" > "${fx}/state/running_worker_id"
+  echo "false" > "${fx}/state/worker_running"
+  echo '{"status":"ok"}' > "${fx}/state/worker_health_body"
   echo "200" > "${fx}/state/api_http_code"
   echo "200" > "${fx}/state/web_http_code"
   echo "smart_lms:4" > "${fx}/state/db_fingerprint"
@@ -181,14 +184,25 @@ case "\${subcmd}" in
       "{{.State.Running}}")
         case "\${target}" in
           smart_lms_postgres|smart_lms_redis|smart_lms_minio|smart_lms_gitea) echo "true" ;;
-          smart_lms_worker) echo "false" ;;
+          smart_lms_worker) cat "${fx}/state/worker_running" ;;
           *) echo "true" ;;
+        esac
+        ;;
+      "{{.State.Status}}")
+        case "\${target}" in
+          smart_lms_worker)
+            if [[ "\$(cat "${fx}/state/worker_running")" == "true" ]]; then echo "running"; else echo "exited"; fi
+            ;;
+          *) echo "running" ;;
         esac
         ;;
       "{{.Config.Image}}")
         case "\${target}" in
           smart_lms_api) echo "smart_lms-api" ;;
           smart_lms_web) echo "smart_lms-web" ;;
+          smart_lms_worker)
+            if [[ -s "${fx}/state/running_worker_id" ]]; then echo "smartlms-worker"; else echo ""; fi
+            ;;
           *) echo "" ;;
         esac
         ;;
@@ -196,10 +210,31 @@ case "\${subcmd}" in
         case "\${target}" in
           smart_lms_api) cat "${fx}/state/running_api_id" ;;
           smart_lms_web) cat "${fx}/state/running_web_id" ;;
+          smart_lms_worker) cat "${fx}/state/running_worker_id" ;;
           *) echo "" ;;
         esac
         ;;
+      *'com.docker.compose.project'*)
+        case "\${target}" in
+          smart_lms_api) echo "\${MOCK_API_COMPOSE_PROJECT-smartlms}" ;;
+          smart_lms_worker) echo "\${MOCK_WORKER_COMPOSE_PROJECT-smartlms}" ;;
+          *) echo "smartlms" ;;
+        esac
+        ;;
     esac
+    ;;
+  exec)
+    if [[ "\$*" == *"smart_lms_worker"* && "\$*" == *"4001/worker/health"* ]]; then
+      cat "${fx}/state/worker_health_body"
+      exit 0
+    fi
+    exit 0
+    ;;
+  stop)
+    if [[ "\${1:-}" == "smart_lms_worker" ]]; then
+      echo "false" > "${fx}/state/worker_running"
+    fi
+    exit 0
     ;;
   pull)
     ref="\$1"
@@ -355,6 +390,9 @@ case "\${cmd}" in
         exit 1
       fi
       set_img "smart_lms-web" "sha256:bbbb999999999999999999999999999999999999999999999999999999999999"
+    elif [[ "\${last_arg}" == "worker" ]]; then
+      echo "worker_build_profile=\${COMPOSE_PROFILES:-}" >> "${fx}/state/compose_calls.log"
+      set_img "smartlms-worker" "sha256:dddd999999999999999999999999999999999999999999999999999999999999"
     fi
     ;;
   run)
@@ -392,9 +430,22 @@ case "\${cmd}" in
       else
         echo "200" > "${fx}/state/web_http_code"
       fi
+    elif [[ "\${last_arg}" == "worker" ]]; then
+      echo "worker_up_profile=\${COMPOSE_PROFILES:-}" >> "${fx}/state/compose_calls.log"
+      cur_worker="\$(lookup_img "smartlms-worker")"
+      echo "\${cur_worker}" > "${fx}/state/running_worker_id"
+      echo "true" > "${fx}/state/worker_running"
+      if [[ "\${FAIL_NEW_WORKER_HEALTH:-0}" == "1" && "\${cur_worker}" == "sha256:dddd999999999999999999999999999999999999999999999999999999999999" ]]; then
+        echo '{"status":"degraded"}' > "${fx}/state/worker_health_body"
+      else
+        echo "{\"status\":\"ok\",\"autogradeEnabled\":\${ENABLE_GITEA_AUTOGRADE:-false}}" > "${fx}/state/worker_health_body"
+      fi
     fi
     ;;
   stop)
+    if [[ "\${!#}" == "worker" ]]; then
+      echo "false" > "${fx}/state/worker_running"
+    fi
     exit 0
     ;;
   ps)
@@ -661,7 +712,10 @@ const assert = require('node:assert/strict');
 const doc = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 assert.equal(doc.schemaVersion, '2.2', 'SSM document must use schemaVersion 2.2');
 const params = doc.parameters;
-assert.deepEqual(Object.keys(params).sort(), ['ApiImageDigest', 'CommitSha', 'ImageStrategy', 'WebImageDigest']);
+assert.deepEqual(
+  Object.keys(params).sort(),
+  ['ApiImageDigest', 'CommitSha', 'EnableGiteaAutograde', 'EnableWorker', 'ImageStrategy', 'WebImageDigest', 'WorkerImageDigest'],
+);
 
 const shaRe = new RegExp(params.CommitSha.allowedPattern);
 assert.equal(shaRe.test('0123456789abcdef0123456789abcdef01234567'), true);
@@ -670,11 +724,20 @@ assert.equal(shaRe.test('0123456; rm -rf /'), false);
 
 assert.deepEqual(params.ImageStrategy.allowedValues, ['build', 'ghcr']);
 assert.equal(params.ImageStrategy.default, 'build');
+assert.deepEqual(params.EnableWorker.allowedValues, ['false', 'true']);
+assert.equal(params.EnableWorker.default, 'false');
+assert.deepEqual(params.EnableGiteaAutograde.allowedValues, ['false', 'true']);
+assert.equal(params.EnableGiteaAutograde.default, 'false');
 
 const digestRe = new RegExp(params.ApiImageDigest.allowedPattern);
 assert.equal(digestRe.test(''), true);
 assert.equal(digestRe.test('sha256:' + 'a'.repeat(64)), true);
 assert.equal(digestRe.test('$(whoami)'), false);
+
+const workerDigestRe = new RegExp(params.WorkerImageDigest.allowedPattern);
+assert.equal(workerDigestRe.test(''), true);
+assert.equal(workerDigestRe.test('sha256:' + 'b'.repeat(64)), true);
+assert.equal(workerDigestRe.test('bad;cmd'), false);
 
 const cmds = doc.mainSteps[0].inputs.runCommand.join('\n');
 assert.equal(cmds.includes('runuser -u ubuntu --'), true, 'Must execute deployment as ubuntu via runuser');
@@ -1614,5 +1677,223 @@ fi
 assert_contains "${FX17}/17d_bad_json.out" "Fail-closed: invalid JSON payload" "Case 17d-2: logs fail-closed JSON validation error"
 echo "  -> Case 17 PASSED"
 
+# ==============================================================================
+# CASE 18: `DEPLOY_ENABLE_WORKER=false|true`, Worker Health Rollback & `inspect-worker-queues.sh`
+# ==============================================================================
+echo "=== [Case 18/18] DEPLOY_ENABLE_WORKER=false|true toggle, worker :4001/worker/health rollback & inspect-worker-queues.sh operator tool ==="
+INSPECT_QUEUES_SCRIPT="${REPO_ROOT}/docker/aws/inspect-worker-queues.sh"
+
+# 18a: Default DEPLOY_ENABLE_WORKER=false stops a running worker and verifies stopped state
+create_case_fixture "case18_worker_off"
+FX18A="${SUITES_TMP}/case18_worker_off"
+NEW18A="$(cat "${FX18A}/state/new_commit")"
+echo "true" > "${FX18A}/state/worker_running"
+echo "sha256:3333333333333333333333333333333333333333333333333333333333333333" > "${FX18A}/state/running_worker_id"
+printf 'smartlms-worker=sha256:3333333333333333333333333333333333333333333333333333333333333333\n' >> "${FX18A}/state/images.db"
+
+if ! run_deploy_in_fixture "${FX18A}" "${NEW18A}" DEPLOY_ENABLE_WORKER="false"; then
+  echo "[TEST FAIL] Case 18a: deploy with DEPLOY_ENABLE_WORKER=false failed!" >&2
+  cat "${FX18A}/state/deploy.out" >&2 || true
+  exit 1
+fi
+assert_eq "false" "$(cat "${FX18A}/state/worker_running")" "Case 18a: DEPLOY_ENABLE_WORKER=false stops smart_lms_worker"
+assert_contains "${FX18A}/state/deploy.out" "Verified BullMQ 'worker' remains stopped" "Case 18a: verified worker stopped log"
+
+# 18b: DEPLOY_ENABLE_WORKER=true builds with COMPOSE_PROFILES=autograde-disabled, starts worker, and verifies :4001/worker/health
+create_case_fixture "case18_worker_on"
+FX18B="${SUITES_TMP}/case18_worker_on"
+NEW18B="$(cat "${FX18B}/state/new_commit")"
+
+if ! run_deploy_in_fixture "${FX18B}" "${NEW18B}" DEPLOY_ENABLE_WORKER="true"; then
+  echo "[TEST FAIL] Case 18b: deploy with DEPLOY_ENABLE_WORKER=true failed!" >&2
+  cat "${FX18B}/state/deploy.out" >&2 || true
+  exit 1
+fi
+assert_eq "true" "$(cat "${FX18B}/state/worker_running")" "Case 18b: DEPLOY_ENABLE_WORKER=true starts smart_lms_worker"
+assert_eq "sha256:dddd999999999999999999999999999999999999999999999999999999999999" "$(cat "${FX18B}/state/running_worker_id")" "Case 18b: running worker image updated"
+assert_contains "${FX18B}/state/compose_calls.log" "worker_build_profile=autograde-disabled" "Case 18b: passes COMPOSE_PROFILES=autograde-disabled during worker build"
+assert_contains "${FX18B}/state/compose_calls.log" "worker_up_profile=autograde-disabled" "Case 18b: passes COMPOSE_PROFILES=autograde-disabled during worker up"
+assert_contains "${FX18B}/state/deploy.out" "Healthcheck OK: Worker (:4001/worker/health)" "Case 18b: verified :4001/worker/health"
+
+# 18c: DEPLOY_ENABLE_WORKER=true when new worker fails :4001/worker/health -> rolls back PREV_WORKER_ID & running worker cleanly
+create_case_fixture "case18_worker_rb"
+FX18C="${SUITES_TMP}/case18_worker_rb"
+PREV18C="$(cat "${FX18C}/state/prev_commit")"
+NEW18C="$(cat "${FX18C}/state/new_commit")"
+echo "true" > "${FX18C}/state/worker_running"
+echo "sha256:3333333333333333333333333333333333333333333333333333333333333333" > "${FX18C}/state/running_worker_id"
+printf 'smartlms-worker=sha256:3333333333333333333333333333333333333333333333333333333333333333\n' >> "${FX18C}/state/images.db"
+printf 'smartlms-rollback/worker:previous=sha256:0000333300003333000033330000333300003333000033330000333300003333\n' >> "${FX18C}/state/images.db"
+
+if run_deploy_in_fixture "${FX18C}" "${NEW18C}" DEPLOY_ENABLE_WORKER="true" FAIL_NEW_WORKER_HEALTH="1"; then
+  echo "[TEST FAIL] Case 18c: expected deploy to fail when new worker healthcheck reports degraded!" >&2
+  exit 1
+fi
+assert_eq "${PREV18C}" "$(git -C "${FX18C}/app" rev-parse HEAD)" "Case 18c: HEAD rolled back to PREV_COMMIT"
+assert_eq "sha256:3333333333333333333333333333333333333333333333333333333333333333" "$(cat "${FX18C}/state/running_worker_id")" "Case 18c: running worker container restored to PREV_WORKER_ID"
+assert_contains "${FX18C}/state/images.db" "smartlms-rollback/worker:previous=sha256:0000333300003333000033330000333300003333000033330000333300003333" "Case 18c: worker:previous tag restored from :n-2"
+assert_contains "${FX18C}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 18c: verified rollback logged [ROLLBACK_VERIFIED_OK]"
+
+# 18d: Behavioural test of official BullMQ inspect-worker-queues.sh wrapper (zero raw Redis, zero --drain-waiting, zero password leak)
+FX18D="${SUITES_TMP}/case18_queues"
+mkdir -p "${FX18D}/state" "${FX18D}/config" "${FX18D}/bin"
+
+cat > "${FX18D}/bin/mock-docker.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "docker $*"
+EOF
+chmod +x "${FX18D}/bin/mock-docker.sh"
+
+cat > "${FX18D}/config/compose.sh" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+echo "compose \$*" >> "${FX18D}/state/compose_calls.log"
+echo "=== Smart LMS BullMQ Queue Snapshot (API=BullMQ, Redis DB=1, prefix=bull) ==="
+echo "TOTALS: wait=3 | active=0 | delayed=0 | failed=0"
+EOF
+chmod 700 "${FX18D}/config/compose.sh"
+
+# --drain-waiting MUST ALWAYS be rejected (even with --confirm) to protect student submissions
+if env SMARTLMS_TEST_MODE="1" SMARTLMS_DOCKER_CMD="${FX18D}/bin/mock-docker.sh" \
+  COMPOSE_WRAPPER="${FX18D}/config/compose.sh" \
+  bash "${INSPECT_QUEUES_SCRIPT}" --drain-waiting --confirm > "${FX18D}/drain_blocked.out" 2>&1; then
+  echo "[TEST FAIL] Case 18d: --drain-waiting must be rejected even with --confirm!" >&2
+  exit 1
+fi
+assert_contains "${FX18D}/drain_blocked.out" "Bulk queue draining (--drain-waiting) is disabled" "Case 18d: refuses bulk queue draining"
+
+env SMARTLMS_TEST_MODE="1" SMARTLMS_DOCKER_CMD="${FX18D}/bin/mock-docker.sh" \
+  COMPOSE_WRAPPER="${FX18D}/config/compose.sh" \
+  bash "${INSPECT_QUEUES_SCRIPT}" --status > "${FX18D}/status1.out" 2>&1
+assert_contains "${FX18D}/status1.out" "API=BullMQ" "Case 18d: delegates to official BullMQ API CLI"
+assert_contains "${FX18D}/state/compose_calls.log" "exec -T api node dist/queues/inspect-queues.cli.js --status" "Case 18d: invokes inspect-queues.cli.js inside api container"
+assert_not_contains "${FX18D}/state/compose_calls.log" "REDIS_PASSWORD" "Case 18d: never passes REDIS_PASSWORD on CLI args"
+assert_not_contains "${FX18D}/state/compose_calls.log" "redis-cli" "Case 18d: zero raw redis-cli invocations"
+
+# 18e: Compose project mismatch rejected pre-flight
+create_case_fixture "case18_project_mismatch"
+FX18E="${SUITES_TMP}/case18_project_mismatch"
+NEW18E="$(cat "${FX18E}/state/new_commit")"
+if run_deploy_in_fixture "${FX18E}" "${NEW18E}" MOCK_API_COMPOSE_PROJECT="wrong-project"; then
+  echo "[TEST FAIL] Case 18e: expected deploy to reject Compose project mismatch!" >&2
+  exit 1
+fi
+assert_contains "${FX18E}/state/deploy.out" "[PREFLIGHT: COMPOSE_PROJECT_MISMATCH]" "Case 18e: rejects mismatched Compose project label"
+
+# 18f: Worker rollout pauses queues BEFORE stopping/updating worker and keeps gitea-autograde paused when DEPLOY_ENABLE_GITEA_AUTOGRADE=false
+create_case_fixture "case18_business_only"
+FX18F="${SUITES_TMP}/case18_business_only"
+NEW18F="$(cat "${FX18F}/state/new_commit")"
+echo "true" > "${FX18F}/state/worker_running"
+echo "sha256:3333333333333333333333333333333333333333333333333333333333333333" > "${FX18F}/state/running_worker_id"
+printf 'smartlms-worker=sha256:3333333333333333333333333333333333333333333333333333333333333333\n' >> "${FX18F}/state/images.db"
+echo '{"status":"ok","autogradeEnabled":false}' > "${FX18F}/state/worker_health_body"
+if ! run_deploy_in_fixture "${FX18F}" "${NEW18F}" DEPLOY_ENABLE_WORKER="true" DEPLOY_ENABLE_GITEA_AUTOGRADE="false"; then
+  echo "[TEST FAIL] Case 18f: business-only worker rollout failed!" >&2
+  cat "${FX18F}/state/deploy.out" >&2 || true
+  exit 1
+fi
+assert_contains "${FX18F}/state/compose_calls.log" "inspect-queues.cli.js --pause-all" "Case 18f: pauses queues via BullMQ API before worker update"
+assert_contains "${FX18F}/state/compose_calls.log" "inspect-queues.cli.js --resume-business" "Case 18f: resumes 4 business queues only"
+assert_contains "${FX18F}/state/compose_calls.log" "inspect-queues.cli.js --pause --queue gitea-autograde" "Case 18f: keeps gitea-autograde explicitly paused"
+echo "  -> Case 18 PASSED"
+
+# ==============================================================================
+# CASE 19: TASK 4 Hardening — Persisted QUEUES_PAUSED_BY_DEPLOY Recovery & Fail-Closed Labels/Image IDs
+# ==============================================================================
+echo "=== [Case 19/19] Persisted QUEUES_PAUSED_BY_DEPLOY recovery keeps gitea-autograde paused; missing worker project label fails closed ==="
+
+# 19a: --recover-interrupted with QUEUES_PAUSED_BY_DEPLOY=true and PREV_WORKER_WAS_RUNNING=true resumes business queues & keeps gitea-autograde paused
+create_case_fixture "case19_queue_recover"
+FX19A="${SUITES_TMP}/case19_queue_recover"
+PREV19A="$(cat "${FX19A}/state/prev_commit")"
+NEW19A="$(cat "${FX19A}/state/new_commit")"
+echo "true" > "${FX19A}/state/worker_running"
+echo "sha256:3333333333333333333333333333333333333333333333333333333333333333" > "${FX19A}/state/running_worker_id"
+printf 'smartlms-worker=sha256:3333333333333333333333333333333333333333333333333333333333333333\n' >> "${FX19A}/state/images.db"
+printf 'smartlms-rollback/worker:previous=sha256:0000333300003333000033330000333300003333000033330000333300003333\n' >> "${FX19A}/state/images.db"
+
+cat > "${FX19A}/config/deploy-in-progress.state" <<EOF
+STATE_STATUS=IN_PROGRESS
+PHASE=CONTAINERS_UPDATING
+PREV_COMMIT=${PREV19A}
+TARGET_COMMIT=${NEW19A}
+PREV_API_ID=sha256:1111111111111111111111111111111111111111111111111111111111111111
+PREV_API_TAG=smart_lms-api
+PREV_WEB_ID=sha256:2222222222222222222222222222222222222222222222222222222222222222
+PREV_WEB_TAG=smart_lms-web
+PREV_WORKER_ID=sha256:3333333333333333333333333333333333333333333333333333333333333333
+PREV_WORKER_TAG=smartlms-worker
+PREV_WORKER_WAS_RUNNING=true
+PREEXISTING_RB_API_ID=sha256:0000111100001111000011110000111100001111000011110000111100001111
+PREEXISTING_RB_WEB_ID=sha256:0000222200002222000022220000222200002222000022220000222200002222
+PREEXISTING_RB_WORKER_ID=sha256:0000333300003333000033330000333300003333000033330000333300003333
+HAD_RUNTIME_API_DOCKERFILE=0
+PRE_RUNTIME_API_DF_SHA=
+HAD_RUNTIME_WEB_DOCKERFILE=0
+PRE_RUNTIME_WEB_DF_SHA=
+BACKUP_FILE=${FX19A}/backups/dummy.sql.gz
+ROLLBACK_TAGS_MUTATION_STARTED=false
+ROLLBACK_TAGS_ROTATED=false
+QUEUES_PAUSED_BY_DEPLOY=true
+MIGRATION_PHASE_STARTED=false
+MIGRATION_IN_FLIGHT=false
+MIGRATION_APPLIED=false
+CONTAINERS_TOUCHED=true
+EOF
+
+if ! run_deploy_in_fixture "${FX19A}" "--recover-interrupted" DEPLOY_ENABLE_GITEA_AUTOGRADE="false"; then
+  echo "[TEST FAIL] Case 19a: --recover-interrupted failed restoring paused business queues!" >&2
+  cat "${FX19A}/state/deploy.out" >&2 || true
+  exit 1
+fi
+assert_contains "${FX19A}/state/compose_calls.log" "inspect-queues.cli.js --resume-business" "Case 19a: restores QUEUES_PAUSED_BY_DEPLOY and resumes 4 business queues"
+assert_contains "${FX19A}/state/compose_calls.log" "inspect-queues.cli.js --pause --queue gitea-autograde" "Case 19a: keeps gitea-autograde paused after interrupted recovery"
+assert_contains "${FX19A}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 19a: verified recovery OK"
+
+# 19b: Empty/missing com.docker.compose.project label on smart_lms_worker fails closed
+create_case_fixture "case19_empty_worker_proj"
+FX19B="${SUITES_TMP}/case19_empty_worker_proj"
+NEW19B="$(cat "${FX19B}/state/new_commit")"
+if run_deploy_in_fixture "${FX19B}" "${NEW19B}" DEPLOY_ENABLE_WORKER="true" MOCK_WORKER_COMPOSE_PROJECT=""; then
+  echo "[TEST FAIL] Case 19b: expected deploy to fail closed when smart_lms_worker Compose project label is empty!" >&2
+  exit 1
+fi
+assert_contains "${FX19B}/state/deploy.out" "Compose project missing or mismatch" "Case 19b: fails closed on empty worker Compose project label"
+
+echo "  -> Case 19 PASSED"
+
+# ==============================================================================
+# CASE 20: Worker Image Name Parity (smartlms-worker) & Compose Runner Wiring
+# ==============================================================================
+echo "=== [Case 20/20] smartlms-worker image name parity (build/GHCR/rollback) & docker-compose.yml private runner wiring ==="
+if grep -Fq "smart_lms-worker" "${DEPLOY_SCRIPT}"; then
+  echo "[TEST FAIL] Case 20a: deploy-ec2.sh still contains legacy 'smart_lms-worker' reference!" >&2
+  exit 1
+fi
+assert_contains "${DEPLOY_SCRIPT}" 'DEFAULT_WORKER_IMAGE_TAG="${DEFAULT_WORKER_IMAGE_TAG:-${EXPECTED_COMPOSE_PROJECT}-worker}"' "Case 20a: derives worker image tag from EXPECTED_COMPOSE_PROJECT (smartlms-worker)"
+
+# Verify docker-compose.yml keeps worker/autograde disabled by default, no docker.sock, no public 4100, and sets private runner wiring
+node - "$(to_node_path "${REPO_ROOT}/docker-compose.yml")" <<'EOF'
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const yml = fs.readFileSync(process.argv[2], 'utf8');
+const workerStart = yml.indexOf('\n  worker:');
+const webStart = yml.indexOf('\n  web:');
+assert.ok(workerStart > 0 && webStart > workerStart, 'Could not locate worker service block');
+const workerBlock = yml.slice(workerStart, webStart);
+
+assert.equal(workerBlock.includes('docker.sock'), false, 'worker must NEVER mount docker.sock');
+assert.equal(/\bports:\s*/.test(workerBlock), false, 'worker must NOT publish ports');
+assert.equal(yml.includes('4100:4100'), false, 'port 4100 must NEVER be published publicly');
+assert.ok(workerBlock.includes('ENABLE_GITEA_AUTOGRADE: "${ENABLE_GITEA_AUTOGRADE:-false}"'), 'ENABLE_GITEA_AUTOGRADE must default to false');
+assert.ok(workerBlock.includes('AUTOGRADE_SANDBOX_MODE: "${AUTOGRADE_SANDBOX_MODE:-disabled}"'), 'AUTOGRADE_SANDBOX_MODE must default to disabled');
+assert.ok(workerBlock.includes('AUTOGRADE_RUNNER_URL: "${AUTOGRADE_RUNNER_URL:-}"'), 'worker must forward AUTOGRADE_RUNNER_URL');
+assert.ok(workerBlock.includes('AUTOGRADE_RUNNER_AUTH_TOKEN: "${AUTOGRADE_RUNNER_AUTH_TOKEN:-}"'), 'worker must forward AUTOGRADE_RUNNER_AUTH_TOKEN');
+assert.ok(workerBlock.includes('"host.docker.internal:host-gateway"'), 'worker must configure host.docker.internal:host-gateway');
+EOF
+
+echo "  -> Case 20 PASSED"
+
 echo ""
-echo "ALL 17 DEPLOY, ROLLBACK, MIGRATION-SAFETY, DB-IDENTITY & SSM ACTIVE-GUARD TEST CASES PASSED!"
+echo "ALL 20 DEPLOY, ROLLBACK, WORKER-TOGGLE, MIGRATION-SAFETY, DB-IDENTITY, SSM ACTIVE-GUARD, QUEUE-RECOVERY & RUNNER-WIRING TEST CASES PASSED!"

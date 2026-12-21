@@ -3,6 +3,7 @@ import { Job, Queue } from 'bullmq';
 import * as crypto from 'crypto';
 import { Readable } from 'stream';
 import {
+  AutogradeStatus,
   AcademicWorkflowType,
   CurriculumUnlockTriggerReason,
   LMS_QUEUE_NAMES,
@@ -10,6 +11,7 @@ import {
   SettingCategory,
   UnlockTargetType,
 } from '@smart-lms/shared';
+import { GiteaApiService } from '../modules/gitea/gitea-api.service';
 import { StorageService } from '../modules/storage/storage.service';
 import { PrismaService } from '../prisma';
 import { AcademicWorkflowsProcessor } from './processors/academic-workflows.processor';
@@ -17,12 +19,22 @@ import {
   CurriculumUnlockProcessor,
   evaluateUnlockRule,
 } from './processors/curriculum-unlock.processor';
+import { GiteaAutogradeProcessor } from './processors/gitea-autograde.processor';
 import {
   SubmissionIntegrityProcessor,
   verifyFileMagicBytes,
 } from './processors/submission-integrity.processor';
-import { ALL_QUEUE_NAMES, buildBullRedisConnectionOptions } from './queues.constants';
+import {
+  ALL_QUEUE_NAMES,
+  buildBullRedisConnectionOptions,
+  BUSINESS_QUEUE_NAMES,
+  isGiteaAutogradeQueueEnabled,
+  resolveActiveQueueNames,
+  resolveDisabledQueueNames,
+  resolveQueueConcurrency,
+} from './queues.constants';
 import { QueuesProducerService } from './queues-producer.service';
+import { QueuesWorkerModule } from './queues-worker.module';
 
 describe('BullMQ Queue Infrastructure & Processors', () => {
   describe('Canonical Queue Registry', () => {
@@ -43,6 +55,28 @@ describe('BullMQ Queue Infrastructure & Processors', () => {
       if (prevDb !== undefined) {
         process.env.REDIS_QUEUE_DB = prevDb;
       }
+
+      // Verify t3.small-safe concurrency defaults and env overrides
+      expect(resolveQueueConcurrency({})).toEqual({
+        'gitea-autograde': 1,
+        'submission-integrity': 2,
+        'curriculum-unlock': 2,
+        'telemetry-rollup': 1,
+        'academic-workflows': 1,
+      });
+      expect(
+        resolveQueueConcurrency({
+          WORKER_CONCURRENCY: '1',
+          WORKER_CONCURRENCY_INTEGRITY: '4',
+          WORKER_CONCURRENCY_AUTOGRADE: '2',
+        }),
+      ).toEqual({
+        'gitea-autograde': 2,
+        'submission-integrity': 4,
+        'curriculum-unlock': 1,
+        'telemetry-rollup': 1,
+        'academic-workflows': 1,
+      });
     });
 
     it('QueuesProducerService inspects metrics, retries failed jobs, and throws 404 on unknown queue', async () => {
@@ -334,6 +368,148 @@ describe('BullMQ Queue Infrastructure & Processors', () => {
       const exportedSettings = uploadedPayload?.settings as Array<{ valueJson: unknown }>;
       expect(exportedSettings[0]?.valueJson).toBe('[REDACTED_SECRET]');
       expect(auditCreateMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('Independent gitea-autograde Toggle & Stale-Job / Grade Protection', () => {
+    it('registers only the 4 business queues when gitea-autograde is disabled and enables all 5 when properly configured', () => {
+      const bizOnlyEnv: NodeJS.ProcessEnv = {
+        NODE_ENV: 'production',
+        ENABLE_GITEA_AUTOGRADE: 'false',
+        AUTOGRADE_SANDBOX_MODE: 'disabled',
+      };
+      expect(isGiteaAutogradeQueueEnabled(bizOnlyEnv)).toBe(false);
+      expect(resolveActiveQueueNames(bizOnlyEnv)).toEqual(BUSINESS_QUEUE_NAMES);
+      expect(resolveDisabledQueueNames(bizOnlyEnv)).toEqual(['gitea-autograde']);
+
+      const bizMod = QueuesWorkerModule.register(bizOnlyEnv);
+      expect(bizMod.providers).not.toContain(GiteaAutogradeProcessor);
+      expect(bizMod.providers).toContain(SubmissionIntegrityProcessor);
+      expect(bizMod.providers).toContain(CurriculumUnlockProcessor);
+      expect(bizMod.providers).toContain(AcademicWorkflowsProcessor);
+
+      // Even if ENABLE_GITEA_AUTOGRADE=true, production MUST reject in-process-dev
+      const prodUnsafeEnv: NodeJS.ProcessEnv = {
+        NODE_ENV: 'production',
+        ENABLE_GITEA_AUTOGRADE: 'true',
+        AUTOGRADE_SANDBOX_MODE: 'in-process-dev',
+        ALLOW_IN_PROCESS_AUTOGRADE_SANDBOX: 'true',
+      };
+      expect(isGiteaAutogradeQueueEnabled(prodUnsafeEnv)).toBe(false);
+      expect(QueuesWorkerModule.register(prodUnsafeEnv).providers).not.toContain(
+        GiteaAutogradeProcessor,
+      );
+
+      // Explicit external runner enables gitea-autograde
+      const extEnv: NodeJS.ProcessEnv = {
+        NODE_ENV: 'production',
+        ENABLE_GITEA_AUTOGRADE: 'true',
+        AUTOGRADE_SANDBOX_MODE: 'external-runner',
+        AUTOGRADE_RUNNER_URL: 'http://sandbox-runner:8088',
+      };
+      expect(isGiteaAutogradeQueueEnabled(extEnv)).toBe(true);
+      expect(resolveActiveQueueNames(extEnv)).toEqual(ALL_QUEUE_NAMES);
+      expect(resolveDisabledQueueNames(extEnv)).toEqual([]);
+      expect(QueuesWorkerModule.register(extEnv).providers).toContain(
+        GiteaAutogradeProcessor,
+      );
+    });
+
+    it('skips duplicate finalized attempts and prevents late retries from overwriting finalized status with SYSTEM_ERROR', async () => {
+      const savedMode = process.env.AUTOGRADE_SANDBOX_MODE;
+      const savedAllow = process.env.ALLOW_IN_PROCESS_AUTOGRADE_SANDBOX;
+      process.env.AUTOGRADE_SANDBOX_MODE = 'in-process-dev';
+      process.env.ALLOW_IN_PROCESS_AUTOGRADE_SANDBOX = 'true';
+
+      try {
+        const attemptUpdateMock = jest.fn();
+        const attemptUpdateManyMock = jest.fn().mockResolvedValue({ count: 0 });
+        const mockPrisma = {
+          submissionAttempt: {
+            findUnique: jest.fn().mockResolvedValue({
+              id: '11111111-1111-4111-8111-111111111111',
+              attemptNumber: 1,
+              autogradeStatus: AutogradeStatus.PASSED,
+            }),
+            update: attemptUpdateMock,
+            updateMany: attemptUpdateManyMock,
+          },
+          assignment: {
+            findUnique: jest.fn().mockResolvedValue({ autogradeConfigJson: null }),
+          },
+        } as unknown as PrismaService;
+
+        const mockGitea = {
+          redactCredentialsFromText: (s: string) => s,
+        } as unknown as GiteaApiService;
+
+        const processor = new GiteaAutogradeProcessor(mockPrisma, mockGitea);
+        const basePayload = {
+          submissionId: '22222222-2222-4222-8222-222222222222',
+          attemptId: '11111111-1111-4111-8111-111111111111',
+          assignmentId: '33333333-3333-4333-8333-333333333333',
+          sectionId: '44444444-4444-4444-8444-444444444444',
+          studentId: '55555555-5555-4555-8555-555555555555',
+          repoOwner: 'lms-submissions',
+          repoName: 'demo-repo',
+          cloneUrl: 'http://gitea:3000/lms-submissions/demo-repo.git',
+          commitSha: 'a'.repeat(40),
+          maxScore: 100,
+          latePenaltyPercent: 0,
+          timeoutSec: 10,
+        };
+
+        const skippedRes = await processor.process({
+          name: 'autograde-commit',
+          attemptsMade: 1,
+          data: basePayload,
+        } as unknown as Job<never>);
+        expect(skippedRes).toMatchObject({
+          autogradeStatus: AutogradeStatus.PASSED,
+          stderrExcerpt: 'Skipped: attempt already finalized',
+        });
+        expect(attemptUpdateMock).not.toHaveBeenCalled();
+
+        // Now simulate missing teacherTestFiles on a QUEUED attempt -> fails closed & guards updateMany
+        (mockPrisma.submissionAttempt.findUnique as jest.Mock).mockResolvedValueOnce({
+          id: basePayload.attemptId,
+          attemptNumber: 1,
+          autogradeStatus: AutogradeStatus.QUEUED,
+        });
+        await expect(
+          processor.process({
+            name: 'autograde-commit',
+            attemptsMade: 0,
+            data: basePayload,
+          } as unknown as Job<never>),
+        ).rejects.toThrow(/TRUSTED_TEACHER_TESTS_REQUIRED/i);
+
+        expect(attemptUpdateManyMock).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: {
+              id: basePayload.attemptId,
+              autogradeStatus: {
+                in: [
+                  AutogradeStatus.NOT_APPLICABLE,
+                  AutogradeStatus.QUEUED,
+                  AutogradeStatus.RUNNING,
+                ],
+              },
+            },
+          }),
+        );
+      } finally {
+        if (savedMode === undefined) {
+          delete process.env.AUTOGRADE_SANDBOX_MODE;
+        } else {
+          process.env.AUTOGRADE_SANDBOX_MODE = savedMode;
+        }
+        if (savedAllow === undefined) {
+          delete process.env.ALLOW_IN_PROCESS_AUTOGRADE_SANDBOX;
+        } else {
+          process.env.ALLOW_IN_PROCESS_AUTOGRADE_SANDBOX = savedAllow;
+        }
+      }
     });
   });
 });

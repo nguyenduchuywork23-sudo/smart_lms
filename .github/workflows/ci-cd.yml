@@ -21,6 +21,22 @@ on:
         options:
           - build
           - ghcr
+      enable_worker:
+        description: 'Enable BullMQ worker on EC2 for trusted business queues (false = default stopped, true = start & health-check smart_lms_worker)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+      enable_gitea_autograde:
+        description: 'Independently enable untrusted gitea-autograde queue (false = default disabled; keep false until OS-level runner is ready)'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 concurrency:
   group: smart-lms-ci-${{ github.workflow }}-${{ github.ref }}
@@ -37,7 +53,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
@@ -52,7 +68,7 @@ jobs:
           grep -v '^\s*#' .env | grep -v '^\s*$' >> "$GITHUB_ENV"
 
       - name: Setup Node.js 22 with npm cache
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: '22'
           cache: 'npm'
@@ -102,13 +118,14 @@ jobs:
           });
           EOF
 
-      - name: Validate bash syntax, LF line endings, SSM Document, Migration Gate & 17-Case Rollback Suite
+      - name: Validate bash syntax, LF line endings, SSM Document, Migration Gate & 18-Case Rollback Suite
         run: |
           for script in \
             docker/gitea/bootstrap-gitea.sh \
             docker/aws/deploy-ec2.sh \
             docker/aws/restore-db-backup.sh \
             docker/aws/check-migration-safety.sh \
+            docker/aws/inspect-worker-queues.sh \
             docker/aws/tests/test-deploy-rollback.sh; do
             if [ -f "$script" ]; then
               if LC_ALL=C grep -q $'\r' "$script"; then
@@ -236,13 +253,15 @@ jobs:
       packages: write
     outputs:
       ghcr_api_image: ${{ steps.meta.outputs.ghcr_api_image }}
+      ghcr_worker_image: ${{ steps.meta.outputs.ghcr_worker_image }}
       ghcr_web_image: ${{ steps.meta.outputs.ghcr_web_image }}
       api_image_digest: ${{ steps.build_api.outputs.digest }}
+      worker_image_digest: ${{ steps.build_worker.outputs.digest }}
       web_image_digest: ${{ steps.build_web.outputs.digest }}
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Compute lowercase GHCR image tags
         id: meta
@@ -254,14 +273,15 @@ jobs:
           fi
           echo "is_main=${IS_MAIN}" >> "$GITHUB_OUTPUT"
           echo "ghcr_api_image=ghcr.io/${REPO_LC}/api:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "ghcr_worker_image=ghcr.io/${REPO_LC}/worker:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
           echo "ghcr_web_image=ghcr.io/${REPO_LC}/web:sha-${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GitHub Container Registry (main branch only)
         if: steps.meta.outputs.is_main == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -269,7 +289,7 @@ jobs:
 
       - name: Build (& push on main) production API image (node:22-alpine, target api, OCI revision label)
         id: build_api
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/api.Dockerfile
@@ -282,15 +302,16 @@ jobs:
           cache-from: type=gha,scope=api-node22
           cache-to: type=gha,mode=max,scope=api-node22
 
-      - name: Build production BullMQ Worker image (node:22-alpine, target worker — CI verification only)
-        uses: docker/build-push-action@v6
+      - name: Build (& push on main) production BullMQ Worker image (node:22-alpine, target worker, USER 10001:10001)
+        id: build_worker
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/api.Dockerfile
           target: worker
-          push: false
-          load: true
-          tags: smart-lms-worker:ci
+          push: ${{ steps.meta.outputs.is_main == 'true' }}
+          load: ${{ steps.meta.outputs.is_main != 'true' }}
+          tags: ${{ steps.meta.outputs.ghcr_worker_image }}
           build-args: |
             GIT_COMMIT_SHA=${{ github.sha }}
           cache-from: type=gha,scope=worker-node22
@@ -298,7 +319,7 @@ jobs:
 
       - name: Build (& push on main) production Next.js 14 Web image (OCI revision & NEXT_PUBLIC_API_URL labels)
         id: build_web
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: docker/web.Dockerfile
@@ -311,26 +332,33 @@ jobs:
           cache-from: type=gha,scope=web-node22
           cache-to: type=gha,mode=max,scope=web-node22
 
-      - name: Verify OCI revision & com.smartlms.next_public_api_url labels on loaded images
+      - name: Verify OCI revision, worker non-root UID 10001:10001 & com.smartlms.next_public_api_url labels on loaded images
         if: steps.meta.outputs.is_main != 'true'
         env:
           GHCR_API_IMAGE: ${{ steps.meta.outputs.ghcr_api_image }}
+          GHCR_WORKER_IMAGE: ${{ steps.meta.outputs.ghcr_worker_image }}
           GHCR_WEB_IMAGE: ${{ steps.meta.outputs.ghcr_web_image }}
           EXPECTED_PUBLIC_URL: ${{ vars.PROD_NEXT_PUBLIC_API_URL || 'https://smart-lms.app/api/v1' }}
         run: |
           if [[ -d docker/aws || "${GITHUB_BASE_REF:-}" == "main" || "${GITHUB_REF:-}" == "refs/heads/main" ]]; then
             API_REV="$(docker image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "${GHCR_API_IMAGE}")"
+            WORKER_REV="$(docker image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "${GHCR_WORKER_IMAGE}")"
+            WORKER_USER="$(docker image inspect -f '{{ .Config.User }}' "${GHCR_WORKER_IMAGE}")"
             WEB_REV="$(docker image inspect -f '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "${GHCR_WEB_IMAGE}")"
             WEB_URL="$(docker image inspect -f '{{ index .Config.Labels "com.smartlms.next_public_api_url" }}' "${GHCR_WEB_IMAGE}")"
-            if [ "${API_REV}" != "${GITHUB_SHA}" ] || [ "${WEB_REV}" != "${GITHUB_SHA}" ]; then
-              echo "::error::OCI revision label mismatch (api=${API_REV}, web=${WEB_REV}, expected=${GITHUB_SHA})"
+            if [ "${API_REV}" != "${GITHUB_SHA}" ] || [ "${WORKER_REV}" != "${GITHUB_SHA}" ] || [ "${WEB_REV}" != "${GITHUB_SHA}" ]; then
+              echo "::error::OCI revision label mismatch (api=${API_REV}, worker=${WORKER_REV}, web=${WEB_REV}, expected=${GITHUB_SHA})"
+              exit 1
+            fi
+            if [ "${WORKER_USER}" != "10001:10001" ]; then
+              echo "::error::Worker OCI User mismatch (got=${WORKER_USER}, expected=10001:10001)"
               exit 1
             fi
             if [ "${WEB_URL}" != "${EXPECTED_PUBLIC_URL}" ]; then
               echo "::error::com.smartlms.next_public_api_url mismatch (got=${WEB_URL}, expected=${EXPECTED_PUBLIC_URL})"
               exit 1
             fi
-            echo "Verified OCI labels: revision=${GITHUB_SHA}, com.smartlms.next_public_api_url=${WEB_URL}"
+            echo "Verified OCI labels & non-root worker: revision=${GITHUB_SHA}, worker_user=${WORKER_USER}, com.smartlms.next_public_api_url=${WEB_URL}"
           fi
 
   deploy-aws-ssm:
@@ -369,6 +397,7 @@ jobs:
               echo "- **SSM Document**: \`${AWS_SSM_DOCUMENT_NAME}\` (zero arbitrary \`AWS-RunShellScript\`)"
               echo "- **Pre-Built GHCR Images Ready**:"
               echo "  - API: \`${{ needs.docker-build-verify.outputs.ghcr_api_image }}\` (\`${{ needs.docker-build-verify.outputs.api_image_digest }}\`)"
+              echo "  - Worker: \`${{ needs.docker-build-verify.outputs.ghcr_worker_image }}\` (\`${{ needs.docker-build-verify.outputs.worker_image_digest }}\`)"
               echo "  - Web: \`${{ needs.docker-build-verify.outputs.ghcr_web_image }}\` (\`${{ needs.docker-build-verify.outputs.web_image_digest }}\`)"
               echo "- **Status**: \`CD_ENABLED\` is currently \`${CD_ENABLED:-false}\` (safe review mode)."
               echo ""
@@ -400,7 +429,7 @@ jobs:
 
       - name: Configure AWS Credentials via GitHub OIDC (`ap-southeast-2`, Zero Static Keys)
         if: steps.gate.outputs.proceed == 'true'
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.AWS_OIDC_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION || 'ap-southeast-2' }}
@@ -413,7 +442,10 @@ jobs:
           SSM_DOC_NAME: ${{ vars.AWS_SSM_DOCUMENT_NAME || 'SmartLMS-Production-Deploy' }}
           DEPLOY_SHA: ${{ github.sha }}
           STRATEGY: ${{ inputs.image_strategy || vars.AWS_IMAGE_STRATEGY || 'build' }}
+          ENABLE_WORKER: ${{ inputs.enable_worker || vars.AWS_ENABLE_WORKER || 'false' }}
+          ENABLE_GITEA_AUTOGRADE: ${{ inputs.enable_gitea_autograde || vars.AWS_ENABLE_GITEA_AUTOGRADE || 'false' }}
           RAW_API_DIGEST: ${{ needs.docker-build-verify.outputs.api_image_digest }}
+          RAW_WORKER_DIGEST: ${{ needs.docker-build-verify.outputs.worker_image_digest }}
           RAW_WEB_DIGEST: ${{ needs.docker-build-verify.outputs.web_image_digest }}
         run: |
           set -euo pipefail
@@ -464,11 +496,24 @@ jobs:
           echo "Active SSM command guard OK: 0 Pending or Executing commands in region ${AWS_REGION:-ap-southeast-2}."
           # --- END_ACTIVE_SSM_COMMAND_GUARD ---
 
+          if [ "${ENABLE_WORKER}" != "false" ] && [ "${ENABLE_WORKER}" != "true" ]; then
+            echo "::error::Invalid ENABLE_WORKER='${ENABLE_WORKER}' (expected 'false' or 'true')."
+            exit 1
+          fi
+          if [ "${ENABLE_GITEA_AUTOGRADE}" != "false" ] && [ "${ENABLE_GITEA_AUTOGRADE}" != "true" ]; then
+            echo "::error::Invalid ENABLE_GITEA_AUTOGRADE='${ENABLE_GITEA_AUTOGRADE}' (expected 'false' or 'true')."
+            exit 1
+          fi
+
           API_DIGEST=""
+          WORKER_DIGEST=""
           WEB_DIGEST=""
           if [ "${STRATEGY}" = "ghcr" ]; then
             if printf '%s' "${RAW_API_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
               API_DIGEST="${RAW_API_DIGEST}"
+            fi
+            if printf '%s' "${RAW_WORKER_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+              WORKER_DIGEST="${RAW_WORKER_DIGEST}"
             fi
             if printf '%s' "${RAW_WEB_DIGEST}" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
               WEB_DIGEST="${RAW_WEB_DIGEST}"
@@ -480,11 +525,17 @@ jobs:
             --arg strategy "${STRATEGY}" \
             --arg api_digest "${API_DIGEST}" \
             --arg web_digest "${WEB_DIGEST}" \
+            --arg enable_worker "${ENABLE_WORKER}" \
+            --arg enable_autograde "${ENABLE_GITEA_AUTOGRADE}" \
+            --arg worker_digest "${WORKER_DIGEST}" \
             '{
               CommitSha: [$sha],
               ImageStrategy: [$strategy],
               ApiImageDigest: [$api_digest],
-              WebImageDigest: [$web_digest]
+              WebImageDigest: [$web_digest],
+              EnableWorker: [$enable_worker],
+              EnableGiteaAutograde: [$enable_autograde],
+              WorkerImageDigest: [$worker_digest]
             }')"
 
           # 2. Single-attempt dispatch (AWS_MAX_ATTEMPTS=1) with 180s delivery timeout

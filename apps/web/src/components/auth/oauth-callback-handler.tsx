@@ -6,6 +6,7 @@ import { Loader2, ShieldAlert } from 'lucide-react';
 import { AuthChallenge, GlobalRole } from '@smart-lms/shared';
 import type { ApiSchemas } from '@smart-lms/shared/generated';
 import { apiClientRequest } from '@/lib/api-client';
+import { clearEphemeralGitTokens } from '@/lib/ephemeral-git-tokens';
 import { getRoleDefaultPath, isValidGlobalRole } from '@/lib/auth-edge';
 import { Button } from '@/components/ui/button';
 
@@ -16,6 +17,7 @@ export function OAuthCallbackHandler(): React.ReactElement {
 
   React.useEffect(() => {
     let active = true;
+    clearEphemeralGitTokens();
 
     const completeOAuthFlow = async (): Promise<void> => {
       const explicitError = searchParams.get('error');

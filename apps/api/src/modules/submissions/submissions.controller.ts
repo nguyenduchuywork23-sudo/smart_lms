@@ -10,6 +10,7 @@ import {
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
+  ApiBody,
   ApiOperation,
   ApiParam,
   ApiResponse,
@@ -27,6 +28,7 @@ import {
 import {
   DraftSavedResponseDto,
   FullSubmissionWorkspaceDto,
+  ProvisionGiteaWorkspaceRequestDto,
   ProvisionGiteaWorkspaceResponseDto,
   SaveSubmissionDraftDto,
   SubmissionAttemptDetailDto,
@@ -130,6 +132,7 @@ export class SubmissionsController {
   })
   @ApiParam({ name: 'sectionId', format: 'uuid' })
   @ApiParam({ name: 'assignmentId', format: 'uuid' })
+  @ApiBody({ type: ProvisionGiteaWorkspaceRequestDto, required: false })
   @ApiOperation({
     summary: 'Provision private student Gitea repository from starter template and bind webhook',
   })
@@ -140,11 +143,13 @@ export class SubmissionsController {
     @Param('sectionId', ParseUUIDPipe) sectionId: string,
     @Param('assignmentId', ParseUUIDPipe) assignmentId: string,
     @CurrentUser() user: AuthenticatedUser,
+    @Body() dto?: ProvisionGiteaWorkspaceRequestDto,
   ): Promise<ProvisionGiteaWorkspaceResponseDto> {
     return this.submissionsService.provisionGiteaStudentWorkspace(
       sectionId,
       assignmentId,
       user.sub,
+      dto,
     );
   }
 

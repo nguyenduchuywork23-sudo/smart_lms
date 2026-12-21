@@ -3392,6 +3392,16 @@
             }
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProvisionGiteaWorkspaceRequestDto"
+              }
+            }
+          }
+        },
         "responses": {
           "201": {
             "description": "",
@@ -9416,6 +9426,16 @@
           "sha256"
         ]
       },
+      "ProvisionGiteaWorkspaceRequestDto": {
+        "type": "object",
+        "properties": {
+          "issueGitToken": {
+            "type": "boolean",
+            "description": "When true, mints or rotates a one-time scoped Gitea HTTPS Personal Access Token (write:repository, read:user) for git clone/push.",
+            "default": false
+          }
+        }
+      },
       "ProvisionGiteaWorkspaceResponseDto": {
         "type": "object",
         "properties": {
@@ -9454,6 +9474,15 @@
               "GRADED",
               "APPEALED"
             ]
+          },
+          "giteaUsername": {
+            "type": "string",
+            "example": "stu-2026001"
+          },
+          "gitHttpToken": {
+            "type": "object",
+            "nullable": true,
+            "description": "One-time scoped Gitea HTTPS Personal Access Token (write:repository, read:user). Returned only when Gitea account is newly auto-created or when issueGitToken=true; never stored by Smart LMS."
           }
         },
         "required": [
@@ -9463,7 +9492,8 @@
           "cloneUrl",
           "sshUrl",
           "branch",
-          "status"
+          "status",
+          "giteaUsername"
         ]
       },
       "RubricScoreBreakdownItemDto": {
@@ -9652,6 +9682,10 @@
             "type": "object",
             "nullable": true
           },
+          "giteaUsername": {
+            "type": "object",
+            "nullable": true
+          },
           "finalScore": {
             "type": "object",
             "nullable": true
@@ -9742,6 +9776,10 @@
             "nullable": true
           },
           "giteaCloneUrl": {
+            "type": "object",
+            "nullable": true
+          },
+          "giteaUsername": {
             "type": "object",
             "nullable": true
           },
