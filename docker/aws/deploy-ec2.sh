@@ -133,6 +133,7 @@ PREV_WEB_TAG=""
 PREV_WORKER_ID=""
 PREV_WORKER_TAG=""
 PREV_WORKER_WAS_RUNNING="false"
+PREV_WORKER_AUTOGRADE_ENABLED=""
 PREEXISTING_RB_API_ID=""
 PREEXISTING_RB_WEB_ID=""
 PREEXISTING_RB_WORKER_ID=""
@@ -218,6 +219,7 @@ PREV_WEB_TAG=${PREV_WEB_TAG}
 PREV_WORKER_ID=${PREV_WORKER_ID}
 PREV_WORKER_TAG=${PREV_WORKER_TAG}
 PREV_WORKER_WAS_RUNNING=${PREV_WORKER_WAS_RUNNING}
+PREV_WORKER_AUTOGRADE_ENABLED=${PREV_WORKER_AUTOGRADE_ENABLED}
 PREEXISTING_RB_API_ID=${PREEXISTING_RB_API_ID}
 PREEXISTING_RB_WEB_ID=${PREEXISTING_RB_WEB_ID}
 PREEXISTING_RB_WORKER_ID=${PREEXISTING_RB_WORKER_ID}
@@ -248,6 +250,7 @@ SAVED_PREV_WEB_TAG=""
 SAVED_PREV_WORKER_ID=""
 SAVED_PREV_WORKER_TAG=""
 SAVED_PREV_WORKER_WAS_RUNNING="false"
+SAVED_PREV_WORKER_AUTOGRADE_ENABLED=""
 SAVED_PREEXISTING_RB_API_ID=""
 SAVED_PREEXISTING_RB_WEB_ID=""
 SAVED_PREEXISTING_RB_WORKER_ID=""
@@ -278,6 +281,7 @@ load_persisted_deploy_state() {
   SAVED_PREV_WORKER_ID=""
   SAVED_PREV_WORKER_TAG=""
   SAVED_PREV_WORKER_WAS_RUNNING="false"
+  SAVED_PREV_WORKER_AUTOGRADE_ENABLED=""
   SAVED_PREEXISTING_RB_API_ID=""
   SAVED_PREEXISTING_RB_WEB_ID=""
   SAVED_PREEXISTING_RB_WORKER_ID=""
@@ -309,6 +313,7 @@ load_persisted_deploy_state() {
       PREV_WORKER_ID) SAVED_PREV_WORKER_ID="${v}" ;;
       PREV_WORKER_TAG) SAVED_PREV_WORKER_TAG="${v}" ;;
       PREV_WORKER_WAS_RUNNING) SAVED_PREV_WORKER_WAS_RUNNING="${v}" ;;
+      PREV_WORKER_AUTOGRADE_ENABLED) SAVED_PREV_WORKER_AUTOGRADE_ENABLED="${v}" ;;
       PREEXISTING_RB_API_ID) SAVED_PREEXISTING_RB_API_ID="${v}" ;;
       PREEXISTING_RB_WEB_ID) SAVED_PREEXISTING_RB_WEB_ID="${v}" ;;
       PREEXISTING_RB_WORKER_ID) SAVED_PREEXISTING_RB_WORKER_ID="${v}" ;;
@@ -607,6 +612,15 @@ verify_web_http_200() {
   return 1
 }
 
+normalize_worker_image_tag() {
+  local raw_ref="${1:-}"
+  if [[ -z "${raw_ref}" || "${raw_ref}" =~ ^sha256:[0-9a-fA-F]{64}$ || "${raw_ref}" == *"@sha256:"* ]]; then
+    printf '%s' "${DEFAULT_WORKER_IMAGE_TAG}"
+  else
+    printf '%s' "${raw_ref}"
+  fi
+}
+
 verify_worker_healthy() {
   local label="$1"
   local timeout_sec="$2"
@@ -615,6 +629,11 @@ verify_worker_healthy() {
   local w_running="false"
   local w_project=""
   local w_body=""
+
+  if [[ -n "${expect_autograde}" && "${expect_autograde}" != "true" && "${expect_autograde}" != "false" ]]; then
+    log "Healthcheck FAILED: ${label} invalid expected autogradeEnabled='${expect_autograde}'."
+    return 1
+  fi
 
   while (( elapsed < timeout_sec )); do
     w_running="$(docker_cmd inspect -f '{{.State.Running}}' smart_lms_worker 2>/dev/null || echo 'false')"
@@ -626,13 +645,13 @@ verify_worker_healthy() {
       fi
       w_body="$(docker_cmd exec smart_lms_worker wget -qO- http://127.0.0.1:4001/worker/health 2>/dev/null || echo '')"
       if printf '%s' "${w_body}" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
-        if [[ -n "${expect_autograde}" ]] && printf '%s' "${w_body}" | grep -Fq '"autogradeEnabled"'; then
-          if ! printf '%s' "${w_body}" | grep -Eq "\"autogradeEnabled\"[[:space:]]*:[[:space:]]*${expect_autograde}"; then
-            log "Healthcheck FAILED: ${label} autogradeEnabled mismatch (expected=${expect_autograde}, body=${w_body:0:180})."
+        if [[ -n "${expect_autograde}" ]]; then
+          if ! printf '%s' "${w_body}" | grep -Eq "\"autogradeEnabled\"[[:space:]]*:[[:space:]]*${expect_autograde}([[:space:],}]|$)"; then
+            log "Healthcheck FAILED: ${label} missing or mismatched autogradeEnabled (expected=${expect_autograde}, body=${w_body:0:180})."
             return 1
           fi
         fi
-        log "Healthcheck OK: ${label} (:4001/worker/health -> status=ok, project=${w_project:-n/a}) in ${elapsed}s."
+        log "Healthcheck OK: ${label} (:4001/worker/health -> status=ok, autogradeEnabled=${expect_autograde:-unchecked}, project=${w_project:-n/a}) in ${elapsed}s."
         return 0
       fi
     fi
@@ -641,6 +660,20 @@ verify_worker_healthy() {
   done
 
   log "Healthcheck FAILED after ${timeout_sec}s: ${label} (running=${w_running}, project=${w_project}, body=${w_body:0:120})"
+  return 1
+}
+
+capture_worker_autograde_state() {
+  local w_body=""
+  w_body="$(docker_cmd exec smart_lms_worker wget -qO- http://127.0.0.1:4001/worker/health 2>/dev/null || echo '')"
+  if printf '%s' "${w_body}" | grep -Eq '"autogradeEnabled"[[:space:]]*:[[:space:]]*true([[:space:],}]|$)'; then
+    printf 'true'
+    return 0
+  fi
+  if printf '%s' "${w_body}" | grep -Eq '"autogradeEnabled"[[:space:]]*:[[:space:]]*false([[:space:],}]|$)'; then
+    printf 'false'
+    return 0
+  fi
   return 1
 }
 
@@ -728,7 +761,8 @@ execute_verified_rollback_steps() {
   # Step 3: Restore active service image tags & :previous rollback tags, verifying exact Docker image IDs
   local target_api_tag="${PREV_API_TAG:-smart_lms-api}"
   local target_web_tag="${PREV_WEB_TAG:-smart_lms-web}"
-  local target_worker_tag="${PREV_WORKER_TAG:-${DEFAULT_WORKER_IMAGE_TAG}}"
+  local target_worker_tag
+  target_worker_tag="$(normalize_worker_image_tag "${PREV_WORKER_TAG}")"
   local inspected_id
 
   if [[ -n "${PREV_API_ID}" ]]; then
@@ -903,25 +937,37 @@ execute_verified_rollback_steps() {
       log "[ROLLBACK_ERROR] Step 4: Rollback Web HTTP 200 healthcheck failed."
     fi
 
+    local restore_worker_autograde="${PREV_WORKER_AUTOGRADE_ENABLED}"
     if [[ "${PREV_WORKER_WAS_RUNNING}" == "true" ]]; then
-      if ! COMPOSE_PROFILES="${WORKER_COMPOSE_PROFILE}" "${COMPOSE_WRAPPER}" up -d --no-deps --no-build worker; then
+      if [[ -z "${restore_worker_autograde}" ]]; then
+        log "WARNING: Legacy persisted deploy state is missing PREV_WORKER_AUTOGRADE_ENABLED; conservatively restoring Worker with ENABLE_GITEA_AUTOGRADE=false and keeping gitea-autograde paused."
+        restore_worker_autograde="false"
+      elif [[ "${restore_worker_autograde}" != "true" && "${restore_worker_autograde}" != "false" ]]; then
         ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
-        log "[ROLLBACK_ERROR] Step 4: compose up -d --no-deps --no-build worker failed."
+        log "[ROLLBACK_ERROR] Step 4: invalid persisted PREV_WORKER_AUTOGRADE_ENABLED='${restore_worker_autograde}' (expected 'true' or 'false')."
+        restore_worker_autograde=""
       fi
-      local live_worker_id live_worker_project
-      live_worker_id="$(docker_cmd inspect -f '{{.Image}}' smart_lms_worker 2>/dev/null || echo '')"
-      live_worker_project="$(docker_cmd inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' smart_lms_worker 2>/dev/null || echo '')"
-      if [[ -z "${PREV_WORKER_ID}" || -z "${live_worker_id}" || "${live_worker_id}" != "${PREV_WORKER_ID}" ]]; then
-        ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
-        log "[ROLLBACK_ERROR] Step 4: running smart_lms_worker image '${live_worker_id}' missing or != expected PREV_WORKER_ID '${PREV_WORKER_ID}'."
-      fi
-      if [[ -z "${live_worker_project}" || "${live_worker_project}" != "${EXPECTED_COMPOSE_PROJECT}" ]]; then
-        ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
-        log "[ROLLBACK_ERROR] Step 4: running smart_lms_worker Compose project '${live_worker_project}' missing or != expected '${EXPECTED_COMPOSE_PROJECT}'."
-      fi
-      if ! verify_worker_healthy "Rollback Worker" "${ROLLBACK_HEALTH_TIMEOUT_SEC}"; then
-        ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
-        log "[ROLLBACK_ERROR] Step 4: Rollback Worker :4001/worker/health check failed."
+
+      if [[ -n "${restore_worker_autograde}" ]]; then
+        if ! ENABLE_GITEA_AUTOGRADE="${restore_worker_autograde}" COMPOSE_PROFILES="${WORKER_COMPOSE_PROFILE}" "${COMPOSE_WRAPPER}" up -d --force-recreate --no-deps --no-build --pull never worker; then
+          ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+          log "[ROLLBACK_ERROR] Step 4: compose up -d --force-recreate --no-deps --no-build --pull never worker failed."
+        fi
+        local live_worker_id live_worker_project
+        live_worker_id="$(docker_cmd inspect -f '{{.Image}}' smart_lms_worker 2>/dev/null || echo '')"
+        live_worker_project="$(docker_cmd inspect -f '{{ index .Config.Labels "com.docker.compose.project" }}' smart_lms_worker 2>/dev/null || echo '')"
+        if [[ -z "${PREV_WORKER_ID}" || -z "${live_worker_id}" || "${live_worker_id}" != "${PREV_WORKER_ID}" ]]; then
+          ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+          log "[ROLLBACK_ERROR] Step 4: running smart_lms_worker image '${live_worker_id}' missing or != expected PREV_WORKER_ID '${PREV_WORKER_ID}'."
+        fi
+        if [[ -z "${live_worker_project}" || "${live_worker_project}" != "${EXPECTED_COMPOSE_PROJECT}" ]]; then
+          ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+          log "[ROLLBACK_ERROR] Step 4: running smart_lms_worker Compose project '${live_worker_project}' missing or != expected '${EXPECTED_COMPOSE_PROJECT}'."
+        fi
+        if ! verify_worker_healthy "Rollback Worker" "${ROLLBACK_HEALTH_TIMEOUT_SEC}" "${restore_worker_autograde}"; then
+          ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
+          log "[ROLLBACK_ERROR] Step 4: Rollback Worker :4001/worker/health check failed (expected autogradeEnabled=${restore_worker_autograde})."
+        fi
       fi
     else
       local rb_worker_running
@@ -937,15 +983,15 @@ execute_verified_rollback_steps() {
     fi
 
     if [[ "${QUEUES_PAUSED_BY_DEPLOY}" == "true" && "${ROLLBACK_ERRORS}" -eq 0 && "${PREV_WORKER_WAS_RUNNING}" == "true" ]]; then
-      if [[ "${DEPLOY_ENABLE_GITEA_AUTOGRADE}" == "true" ]]; then
+      if [[ "${restore_worker_autograde}" == "true" ]]; then
         if ! run_official_queue_cli "--resume-all" >/dev/null 2>&1; then
           ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
-          log "[ROLLBACK_ERROR] Step 4: failed resuming all BullMQ queues after rollback."
+          log "[ROLLBACK_ERROR] Step 4: failed resuming all BullMQ queues after rollback (pre-deploy autogradeEnabled=true)."
         fi
       else
         if ! run_official_queue_cli "--resume-business" >/dev/null 2>&1; then
           ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
-          log "[ROLLBACK_ERROR] Step 4: failed resuming 4 business BullMQ queues after rollback."
+          log "[ROLLBACK_ERROR] Step 4: failed resuming 4 business BullMQ queues after rollback (pre-deploy autogradeEnabled=false)."
         fi
         if ! "${COMPOSE_WRAPPER}" exec -T api node dist/queues/inspect-queues.cli.js --pause --queue gitea-autograde >/dev/null 2>&1; then
           ROLLBACK_ERRORS=$(( ROLLBACK_ERRORS + 1 ))
@@ -1049,8 +1095,9 @@ recover_from_persisted_state() {
   PREV_WEB_ID="${SAVED_PREV_WEB_ID}"
   PREV_WEB_TAG="${SAVED_PREV_WEB_TAG}"
   PREV_WORKER_ID="${SAVED_PREV_WORKER_ID}"
-  PREV_WORKER_TAG="${SAVED_PREV_WORKER_TAG}"
+  PREV_WORKER_TAG="$(normalize_worker_image_tag "${SAVED_PREV_WORKER_TAG}")"
   PREV_WORKER_WAS_RUNNING="${SAVED_PREV_WORKER_WAS_RUNNING}"
+  PREV_WORKER_AUTOGRADE_ENABLED="${SAVED_PREV_WORKER_AUTOGRADE_ENABLED}"
   PREEXISTING_RB_API_ID="${SAVED_PREEXISTING_RB_API_ID}"
   PREEXISTING_RB_WEB_ID="${SAVED_PREEXISTING_RB_WEB_ID}"
   PREEXISTING_RB_WORKER_ID="${SAVED_PREEXISTING_RB_WORKER_ID}"
@@ -1312,14 +1359,22 @@ PREV_WEB_TAG="$(docker_cmd inspect -f '{{.Config.Image}}' smart_lms_web 2>/dev/n
 PREV_WEB_ID="$(docker_cmd inspect -f '{{.Image}}' smart_lms_web 2>/dev/null || echo '')"
 PREV_WORKER_WAS_RUNNING="$(docker_cmd inspect -f '{{.State.Running}}' smart_lms_worker 2>/dev/null || echo 'false')"
 [[ "${PREV_WORKER_WAS_RUNNING}" == "true" ]] || PREV_WORKER_WAS_RUNNING="false"
-PREV_WORKER_TAG="$(docker_cmd inspect -f '{{.Config.Image}}' smart_lms_worker 2>/dev/null || echo '')"
+PREV_WORKER_TAG="$(normalize_worker_image_tag "$(docker_cmd inspect -f '{{.Config.Image}}' smart_lms_worker 2>/dev/null || echo '')")"
 PREV_WORKER_ID="$(docker_cmd inspect -f '{{.Image}}' smart_lms_worker 2>/dev/null || echo '')"
-if [[ -z "${PREV_WORKER_ID}" && -n "${PREV_WORKER_TAG}" ]]; then
+if [[ -z "${PREV_WORKER_ID}" ]]; then
   PREV_WORKER_ID="$(docker_cmd image inspect -f '{{.Id}}' "${PREV_WORKER_TAG}" 2>/dev/null || echo '')"
 fi
-if [[ -z "${PREV_WORKER_ID}" ]]; then
+if [[ -z "${PREV_WORKER_ID}" && "${PREV_WORKER_TAG}" != "${DEFAULT_WORKER_IMAGE_TAG}" ]]; then
   PREV_WORKER_ID="$(docker_cmd image inspect -f '{{.Id}}' "${DEFAULT_WORKER_IMAGE_TAG}" 2>/dev/null || echo '')"
-  [[ -n "${PREV_WORKER_ID}" && -z "${PREV_WORKER_TAG}" ]] && PREV_WORKER_TAG="${DEFAULT_WORKER_IMAGE_TAG}"
+  [[ -n "${PREV_WORKER_ID}" ]] && PREV_WORKER_TAG="${DEFAULT_WORKER_IMAGE_TAG}"
+fi
+if [[ "${PREV_WORKER_WAS_RUNNING}" == "true" ]]; then
+  if ! PREV_WORKER_AUTOGRADE_ENABLED="$(capture_worker_autograde_state)"; then
+    die "[PREFLIGHT: WORKER_AUTOGRADE_STATE_UNKNOWN] Running smart_lms_worker did not report boolean autogradeEnabled on :4001/worker/health. Refusing deployment without verified pre-deploy state."
+  fi
+  log "Captured pre-deploy Worker state: running=true, tag=${PREV_WORKER_TAG}, autogradeEnabled=${PREV_WORKER_AUTOGRADE_ENABLED}."
+else
+  PREV_WORKER_AUTOGRADE_ENABLED="false"
 fi
 PREEXISTING_RB_API_ID="$(docker_cmd image inspect -f '{{.Id}}' "${ROLLBACK_API_REF}" 2>/dev/null || echo '')"
 PREEXISTING_RB_WEB_ID="$(docker_cmd image inspect -f '{{.Id}}' "${ROLLBACK_WEB_REF}" 2>/dev/null || echo '')"
@@ -1515,7 +1570,9 @@ try_pull_and_verify_ghcr_images() {
   docker_cmd tag "${api_ref}" "${PREV_API_TAG:-smart_lms-api}" || die "Failed tagging GHCR API image '${api_ref}'."
   docker_cmd tag "${web_ref}" "${PREV_WEB_TAG:-smart_lms-web}" || die "Failed tagging GHCR Web image '${web_ref}'."
   if [[ -n "${worker_ref}" ]]; then
-    docker_cmd tag "${worker_ref}" "${PREV_WORKER_TAG:-${DEFAULT_WORKER_IMAGE_TAG}}" || die "Failed tagging GHCR Worker image '${worker_ref}'."
+    local target_ghcr_worker_tag
+    target_ghcr_worker_tag="$(normalize_worker_image_tag "${PREV_WORKER_TAG}")"
+    docker_cmd tag "${worker_ref}" "${target_ghcr_worker_tag}" || die "Failed tagging GHCR Worker image '${worker_ref}' -> '${target_ghcr_worker_tag}'."
   fi
   log "Mode A (GHCR): Verified OCI revision + NEXT_PUBLIC_API_URL parity and tagged images."
   return 0
@@ -1594,14 +1651,15 @@ if [[ "${DEPLOY_ENABLE_WORKER}" == "true" ]]; then
       die "Failed pausing BullMQ queues via official BullMQ API prior to worker rollout."
     fi
   fi
-  log "DEPLOY_ENABLE_WORKER=true (ENABLE_GITEA_AUTOGRADE=${DEPLOY_ENABLE_GITEA_AUTOGRADE}): Starting 'worker' container (--no-deps --no-build, profile=${WORKER_COMPOSE_PROFILE}, project=${EXPECTED_COMPOSE_PROJECT})..."
-  ENABLE_GITEA_AUTOGRADE="${DEPLOY_ENABLE_GITEA_AUTOGRADE}" COMPOSE_PROFILES="${WORKER_COMPOSE_PROFILE}" "${COMPOSE_WRAPPER}" up -d --no-deps --no-build worker
+  log "DEPLOY_ENABLE_WORKER=true (ENABLE_GITEA_AUTOGRADE=${DEPLOY_ENABLE_GITEA_AUTOGRADE}): Starting 'worker' container (--force-recreate --no-deps --no-build --pull never, profile=${WORKER_COMPOSE_PROFILE}, project=${EXPECTED_COMPOSE_PROJECT})..."
+  ENABLE_GITEA_AUTOGRADE="${DEPLOY_ENABLE_GITEA_AUTOGRADE}" COMPOSE_PROFILES="${WORKER_COMPOSE_PROFILE}" "${COMPOSE_WRAPPER}" up -d --force-recreate --no-deps --no-build --pull never worker
   verify_worker_healthy "Worker (:4001/worker/health)" "${HEALTH_TIMEOUT_SEC}" "${DEPLOY_ENABLE_GITEA_AUTOGRADE}"
 
   NEW_WORKER_IMG_ID="$(docker_cmd inspect -f '{{.Image}}' smart_lms_worker 2>/dev/null || echo '')"
-  EXPECTED_WORKER_TAG_ID="$(docker_cmd image inspect -f '{{.Id}}' "${PREV_WORKER_TAG:-${DEFAULT_WORKER_IMAGE_TAG}}" 2>/dev/null || echo '')"
+  CANONICAL_WORKER_TAG="$(normalize_worker_image_tag "${PREV_WORKER_TAG}")"
+  EXPECTED_WORKER_TAG_ID="$(docker_cmd image inspect -f '{{.Id}}' "${CANONICAL_WORKER_TAG}" 2>/dev/null || echo '')"
   if [[ -z "${EXPECTED_WORKER_TAG_ID}" || -z "${NEW_WORKER_IMG_ID}" || "${NEW_WORKER_IMG_ID}" != "${EXPECTED_WORKER_TAG_ID}" ]]; then
-    die "Worker image ID verification failed after rollout (running='${NEW_WORKER_IMG_ID}', expected tag ID='${EXPECTED_WORKER_TAG_ID}')."
+    die "Worker image ID verification failed after rollout (running='${NEW_WORKER_IMG_ID}', expected '${CANONICAL_WORKER_TAG}' ID='${EXPECTED_WORKER_TAG_ID}')."
   fi
 
   if [[ "${DEPLOY_ENABLE_GITEA_AUTOGRADE}" == "true" ]]; then

@@ -141,7 +141,7 @@ EOF
   echo "sha256:2222222222222222222222222222222222222222222222222222222222222222" > "${fx}/state/running_web_id"
   echo "" > "${fx}/state/running_worker_id"
   echo "false" > "${fx}/state/worker_running"
-  echo '{"status":"ok"}' > "${fx}/state/worker_health_body"
+  echo '{"status":"ok","autogradeEnabled":false}' > "${fx}/state/worker_health_body"
   echo "200" > "${fx}/state/api_http_code"
   echo "200" > "${fx}/state/web_http_code"
   echo "smart_lms:4" > "${fx}/state/db_fingerprint"
@@ -432,11 +432,18 @@ case "\${cmd}" in
       fi
     elif [[ "\${last_arg}" == "worker" ]]; then
       echo "worker_up_profile=\${COMPOSE_PROFILES:-}" >> "${fx}/state/compose_calls.log"
+      echo "worker_up_autograde=\${ENABLE_GITEA_AUTOGRADE:-}" >> "${fx}/state/compose_calls.log"
+      echo "worker_up_args=\$*" >> "${fx}/state/compose_calls.log"
       cur_worker="\$(lookup_img "smartlms-worker")"
-      echo "\${cur_worker}" > "${fx}/state/running_worker_id"
+      # Simulate real Docker Compose behavior: only guarantee container image swap when --force-recreate is passed
+      if [[ "\$*" == *"--force-recreate"* ]]; then
+        echo "\${cur_worker}" > "${fx}/state/running_worker_id"
+      fi
       echo "true" > "${fx}/state/worker_running"
       if [[ "\${FAIL_NEW_WORKER_HEALTH:-0}" == "1" && "\${cur_worker}" == "sha256:dddd999999999999999999999999999999999999999999999999999999999999" ]]; then
         echo '{"status":"degraded"}' > "${fx}/state/worker_health_body"
+      elif [[ "\${SIMULATE_MISSING_AUTOGRADE_FIELD:-0}" == "1" && "\${cur_worker}" == "sha256:dddd999999999999999999999999999999999999999999999999999999999999" ]]; then
+        echo '{"status":"ok"}' > "${fx}/state/worker_health_body"
       else
         echo "{\"status\":\"ok\",\"autogradeEnabled\":\${ENABLE_GITEA_AUTOGRADE:-false}}" > "${fx}/state/worker_health_body"
       fi
@@ -1895,5 +1902,215 @@ EOF
 
 echo "  -> Case 20 PASSED"
 
+# ==============================================================================
+# CASE 21: Workflow #56 Hotfix — Force-Recreate, Canonical Tag, Pre-Deploy Autograde State & Fail-Closed Health
+# ==============================================================================
+echo "=== [Case 21/21] Workflow #56 hotfix: --force-recreate/--pull never, canonical smartlms-worker tag, pre-deploy autogradeEnabled restore & legacy state ==="
+
+# 21a: Pre-deploy autogradeEnabled=false + failed deploy with DEPLOY_ENABLE_GITEA_AUTOGRADE=true
+#      -> rollback MUST recreate with --force-recreate --no-deps --no-build --pull never,
+#         restore ENABLE_GITEA_AUTOGRADE=false, resume 4 business queues, and pause gitea-autograde
+create_case_fixture "case21_rb_false"
+FX21A="${SUITES_TMP}/case21_rb_false"
+NEW21A="$(cat "${FX21A}/state/new_commit")"
+echo "true" > "${FX21A}/state/worker_running"
+echo "sha256:3333333333333333333333333333333333333333333333333333333333333333" > "${FX21A}/state/running_worker_id"
+echo '{"status":"ok","autogradeEnabled":false}' > "${FX21A}/state/worker_health_body"
+printf 'smartlms-worker=sha256:3333333333333333333333333333333333333333333333333333333333333333\n' >> "${FX21A}/state/images.db"
+printf 'smartlms-rollback/worker:previous=sha256:0000333300003333000033330000333300003333000033330000333300003333\n' >> "${FX21A}/state/images.db"
+
+if run_deploy_in_fixture "${FX21A}" "${NEW21A}" DEPLOY_ENABLE_WORKER="true" DEPLOY_ENABLE_GITEA_AUTOGRADE="true" FAIL_NEW_WORKER_HEALTH="1"; then
+  echo "[TEST FAIL] Case 21a: expected deploy to fail when new worker healthcheck fails!" >&2
+  exit 1
+fi
+assert_contains "${FX21A}/state/compose_calls.log" "worker_up_args=-d --force-recreate --no-deps --no-build --pull never worker" "Case 21a: uses --force-recreate --no-deps --no-build --pull never"
+assert_contains "${FX21A}/state/compose_calls.log" "inspect-queues.cli.js --resume-business" "Case 21a: resumes 4 business queues per pre-deploy state (false)"
+assert_contains "${FX21A}/state/compose_calls.log" "inspect-queues.cli.js --pause --queue gitea-autograde" "Case 21a: keeps gitea-autograde paused per pre-deploy state (false)"
+assert_not_contains "${FX21A}/state/compose_calls.log" "inspect-queues.cli.js --resume-all" "Case 21a: MUST NOT call --resume-all from failed deploy flag"
+assert_eq "sha256:3333333333333333333333333333333333333333333333333333333333333333" "$(cat "${FX21A}/state/running_worker_id")" "Case 21a: running worker recreated to PREV_WORKER_ID"
+assert_contains "${FX21A}/state/deploy.out" "autogradeEnabled=false" "Case 21a: verifies pre-deploy autogradeEnabled=false"
+assert_contains "${FX21A}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 21a: rollback verified OK"
+
+# 21b: Pre-deploy autogradeEnabled=true + failed deploy with DEPLOY_ENABLE_GITEA_AUTOGRADE=false
+#      -> rollback MUST restore ENABLE_GITEA_AUTOGRADE=true and call --resume-all
+create_case_fixture "case21_rb_true"
+FX21B="${SUITES_TMP}/case21_rb_true"
+NEW21B="$(cat "${FX21B}/state/new_commit")"
+echo "true" > "${FX21B}/state/worker_running"
+echo "sha256:3333333333333333333333333333333333333333333333333333333333333333" > "${FX21B}/state/running_worker_id"
+echo '{"status":"ok","autogradeEnabled":true}' > "${FX21B}/state/worker_health_body"
+printf 'smartlms-worker=sha256:3333333333333333333333333333333333333333333333333333333333333333\n' >> "${FX21B}/state/images.db"
+printf 'smartlms-rollback/worker:previous=sha256:0000333300003333000033330000333300003333000033330000333300003333\n' >> "${FX21B}/state/images.db"
+
+if run_deploy_in_fixture "${FX21B}" "${NEW21B}" DEPLOY_ENABLE_WORKER="true" DEPLOY_ENABLE_GITEA_AUTOGRADE="false" FAIL_NEW_WORKER_HEALTH="1"; then
+  echo "[TEST FAIL] Case 21b: expected deploy to fail when new worker healthcheck fails!" >&2
+  exit 1
+fi
+assert_contains "${FX21B}/state/compose_calls.log" "inspect-queues.cli.js --resume-all" "Case 21b: resumes all 5 queues per pre-deploy state (true)"
+assert_not_contains "${FX21B}/state/compose_calls.log" "inspect-queues.cli.js --resume-business" "Case 21b: MUST NOT downgrade to --resume-business"
+assert_contains "${FX21B}/state/deploy.out" "autogradeEnabled=true" "Case 21b: verifies pre-deploy autogradeEnabled=true"
+assert_contains "${FX21B}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 21b: rollback verified OK"
+
+# 21c: Persisted PREV_WORKER_TAG set to image ID (sha256:...) or digest (@sha256:...) normalizes to smartlms-worker
+create_case_fixture "case21_tag_norm"
+FX21C="${SUITES_TMP}/case21_tag_norm"
+PREV21C="$(cat "${FX21C}/state/prev_commit")"
+NEW21C="$(cat "${FX21C}/state/new_commit")"
+echo "true" > "${FX21C}/state/worker_running"
+echo "sha256:3333333333333333333333333333333333333333333333333333333333333333" > "${FX21C}/state/running_worker_id"
+printf 'smartlms-worker=sha256:3333333333333333333333333333333333333333333333333333333333333333\n' >> "${FX21C}/state/images.db"
+printf 'smartlms-rollback/worker:previous=sha256:0000333300003333000033330000333300003333000033330000333300003333\n' >> "${FX21C}/state/images.db"
+
+cat > "${FX21C}/config/deploy-in-progress.state" <<EOF
+STATE_STATUS=IN_PROGRESS
+PHASE=CONTAINERS_UPDATING
+PREV_COMMIT=${PREV21C}
+TARGET_COMMIT=${NEW21C}
+PREV_API_ID=sha256:1111111111111111111111111111111111111111111111111111111111111111
+PREV_API_TAG=smart_lms-api
+PREV_WEB_ID=sha256:2222222222222222222222222222222222222222222222222222222222222222
+PREV_WEB_TAG=smart_lms-web
+PREV_WORKER_ID=sha256:3333333333333333333333333333333333333333333333333333333333333333
+PREV_WORKER_TAG=ghcr.io/nguyenduchuywork23-sudo/smart_lms/worker@sha256:3333333333333333333333333333333333333333333333333333333333333333
+PREV_WORKER_WAS_RUNNING=true
+PREV_WORKER_AUTOGRADE_ENABLED=false
+PREEXISTING_RB_API_ID=sha256:0000111100001111000011110000111100001111000011110000111100001111
+PREEXISTING_RB_WEB_ID=sha256:0000222200002222000022220000222200002222000022220000222200002222
+PREEXISTING_RB_WORKER_ID=sha256:0000333300003333000033330000333300003333000033330000333300003333
+HAD_RUNTIME_API_DOCKERFILE=0
+PRE_RUNTIME_API_DF_SHA=
+HAD_RUNTIME_WEB_DOCKERFILE=0
+PRE_RUNTIME_WEB_DF_SHA=
+BACKUP_FILE=${FX21C}/backups/dummy.sql.gz
+ROLLBACK_TAGS_MUTATION_STARTED=false
+ROLLBACK_TAGS_ROTATED=false
+QUEUES_PAUSED_BY_DEPLOY=true
+MIGRATION_PHASE_STARTED=false
+MIGRATION_IN_FLIGHT=false
+MIGRATION_APPLIED=false
+CONTAINERS_TOUCHED=true
+EOF
+
+if ! run_deploy_in_fixture "${FX21C}" "--recover-interrupted"; then
+  echo "[TEST FAIL] Case 21c: digest PREV_WORKER_TAG should normalize to smartlms-worker!" >&2
+  cat "${FX21C}/state/deploy.out" >&2 || true
+  exit 1
+fi
+assert_contains "${FX21C}/state/docker_calls.log" "tag sha256:3333333333333333333333333333333333333333333333333333333333333333 smartlms-worker" "Case 21c: restores canonical smartlms-worker tag"
+assert_not_contains "${FX21C}/state/docker_calls.log" "worker@sha256:" "Case 21c: never passes digest as docker tag target"
+
+# 21d: Missing autogradeEnabled field on /worker/health fails closed during rollout (and triggers rollback)
+create_case_fixture "case21_missing_ag"
+FX21D="${SUITES_TMP}/case21_missing_ag"
+NEW21D="$(cat "${FX21D}/state/new_commit")"
+echo "true" > "${FX21D}/state/worker_running"
+echo "sha256:3333333333333333333333333333333333333333333333333333333333333333" > "${FX21D}/state/running_worker_id"
+echo '{"status":"ok","autogradeEnabled":false}' > "${FX21D}/state/worker_health_body"
+printf 'smartlms-worker=sha256:3333333333333333333333333333333333333333333333333333333333333333\n' >> "${FX21D}/state/images.db"
+printf 'smartlms-rollback/worker:previous=sha256:0000333300003333000033330000333300003333000033330000333300003333\n' >> "${FX21D}/state/images.db"
+
+if run_deploy_in_fixture "${FX21D}" "${NEW21D}" DEPLOY_ENABLE_WORKER="true" DEPLOY_ENABLE_GITEA_AUTOGRADE="true" SIMULATE_MISSING_AUTOGRADE_FIELD="1"; then
+  echo "[TEST FAIL] Case 21d: verify_worker_healthy must fail closed when autogradeEnabled field is missing!" >&2
+  exit 1
+fi
+assert_contains "${FX21D}/state/deploy.out" "missing or mismatched autogradeEnabled" "Case 21d: logs missing or mismatched autogradeEnabled"
+assert_contains "${FX21D}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 21d: rolls back cleanly to pre-deploy worker state"
+
+# 21e: Invalid persisted PREV_WORKER_AUTOGRADE_ENABLED fails closed with ROLLBACK_INCOMPLETE
+create_case_fixture "case21_bad_state"
+FX21E="${SUITES_TMP}/case21_bad_state"
+PREV21E="$(cat "${FX21E}/state/prev_commit")"
+NEW21E="$(cat "${FX21E}/state/new_commit")"
+echo "true" > "${FX21E}/state/worker_running"
+echo "sha256:3333333333333333333333333333333333333333333333333333333333333333" > "${FX21E}/state/running_worker_id"
+printf 'smartlms-worker=sha256:3333333333333333333333333333333333333333333333333333333333333333\n' >> "${FX21E}/state/images.db"
+cat > "${FX21E}/config/deploy-in-progress.state" <<EOF
+STATE_STATUS=IN_PROGRESS
+PHASE=CONTAINERS_UPDATING
+PREV_COMMIT=${PREV21E}
+TARGET_COMMIT=${NEW21E}
+PREV_API_ID=sha256:1111111111111111111111111111111111111111111111111111111111111111
+PREV_API_TAG=smart_lms-api
+PREV_WEB_ID=sha256:2222222222222222222222222222222222222222222222222222222222222222
+PREV_WEB_TAG=smart_lms-web
+PREV_WORKER_ID=sha256:3333333333333333333333333333333333333333333333333333333333333333
+PREV_WORKER_TAG=smartlms-worker
+PREV_WORKER_WAS_RUNNING=true
+PREV_WORKER_AUTOGRADE_ENABLED=invalid
+PREEXISTING_RB_API_ID=sha256:0000111100001111000011110000111100001111000011110000111100001111
+PREEXISTING_RB_WEB_ID=sha256:0000222200002222000022220000222200002222000022220000222200002222
+PREEXISTING_RB_WORKER_ID=sha256:0000333300003333000033330000333300003333000033330000333300003333
+HAD_RUNTIME_API_DOCKERFILE=0
+PRE_RUNTIME_API_DF_SHA=
+HAD_RUNTIME_WEB_DOCKERFILE=0
+PRE_RUNTIME_WEB_DF_SHA=
+BACKUP_FILE=${FX21E}/backups/dummy.sql.gz
+ROLLBACK_TAGS_MUTATION_STARTED=false
+ROLLBACK_TAGS_ROTATED=false
+QUEUES_PAUSED_BY_DEPLOY=true
+MIGRATION_PHASE_STARTED=false
+MIGRATION_IN_FLIGHT=false
+MIGRATION_APPLIED=false
+CONTAINERS_TOUCHED=true
+EOF
+
+if run_deploy_in_fixture "${FX21E}" "--recover-interrupted"; then
+  echo "[TEST FAIL] Case 21e: invalid PREV_WORKER_AUTOGRADE_ENABLED must fail closed!" >&2
+  exit 1
+fi
+assert_contains "${FX21E}/state/deploy.out" "invalid persisted PREV_WORKER_AUTOGRADE_ENABLED" "Case 21e: reports invalid persisted flag"
+assert_contains "${FX21E}/state/deploy.out" "[CRITICAL: ROLLBACK_VERIFICATION_FAILED]" "Case 21e: marks ROLLBACK_INCOMPLETE"
+
+# 21f: Legacy persisted state missing PREV_WORKER_AUTOGRADE_ENABLED defaults safely to false (keeps gitea-autograde paused)
+create_case_fixture "case21_legacy_state"
+FX21F="${SUITES_TMP}/case21_legacy_state"
+PREV21F="$(cat "${FX21F}/state/prev_commit")"
+NEW21F="$(cat "${FX21F}/state/new_commit")"
+echo "true" > "${FX21F}/state/worker_running"
+echo "sha256:3333333333333333333333333333333333333333333333333333333333333333" > "${FX21F}/state/running_worker_id"
+printf 'smartlms-worker=sha256:3333333333333333333333333333333333333333333333333333333333333333\n' >> "${FX21F}/state/images.db"
+printf 'smartlms-rollback/worker:previous=sha256:0000333300003333000033330000333300003333000033330000333300003333\n' >> "${FX21F}/state/images.db"
+
+cat > "${FX21F}/config/deploy-in-progress.state" <<EOF
+STATE_STATUS=IN_PROGRESS
+PHASE=CONTAINERS_UPDATING
+PREV_COMMIT=${PREV21F}
+TARGET_COMMIT=${NEW21F}
+PREV_API_ID=sha256:1111111111111111111111111111111111111111111111111111111111111111
+PREV_API_TAG=smart_lms-api
+PREV_WEB_ID=sha256:2222222222222222222222222222222222222222222222222222222222222222
+PREV_WEB_TAG=smart_lms-web
+PREV_WORKER_ID=sha256:3333333333333333333333333333333333333333333333333333333333333333
+PREV_WORKER_TAG=smartlms-worker
+PREV_WORKER_WAS_RUNNING=true
+PREEXISTING_RB_API_ID=sha256:0000111100001111000011110000111100001111000011110000111100001111
+PREEXISTING_RB_WEB_ID=sha256:0000222200002222000022220000222200002222000022220000222200002222
+PREEXISTING_RB_WORKER_ID=sha256:0000333300003333000033330000333300003333000033330000333300003333
+HAD_RUNTIME_API_DOCKERFILE=0
+PRE_RUNTIME_API_DF_SHA=
+HAD_RUNTIME_WEB_DOCKERFILE=0
+PRE_RUNTIME_WEB_DF_SHA=
+BACKUP_FILE=${FX21F}/backups/dummy.sql.gz
+ROLLBACK_TAGS_MUTATION_STARTED=false
+ROLLBACK_TAGS_ROTATED=false
+QUEUES_PAUSED_BY_DEPLOY=true
+MIGRATION_PHASE_STARTED=false
+MIGRATION_IN_FLIGHT=false
+MIGRATION_APPLIED=false
+CONTAINERS_TOUCHED=true
+EOF
+
+if ! run_deploy_in_fixture "${FX21F}" "--recover-interrupted" DEPLOY_ENABLE_GITEA_AUTOGRADE="true"; then
+  echo "[TEST FAIL] Case 21f: legacy persisted state without PREV_WORKER_AUTOGRADE_ENABLED should recover conservatively with false!" >&2
+  cat "${FX21F}/state/deploy.out" >&2 || true
+  exit 1
+fi
+assert_contains "${FX21F}/state/deploy.out" "Legacy persisted deploy state is missing PREV_WORKER_AUTOGRADE_ENABLED" "Case 21f: warns on legacy state"
+assert_contains "${FX21F}/state/compose_calls.log" "inspect-queues.cli.js --resume-business" "Case 21f: resumes 4 business queues"
+assert_contains "${FX21F}/state/compose_calls.log" "inspect-queues.cli.js --pause --queue gitea-autograde" "Case 21f: keeps gitea-autograde paused"
+assert_contains "${FX21F}/state/deploy.out" "[ROLLBACK_VERIFIED_OK]" "Case 21f: verified legacy recovery OK"
+
+echo "  -> Case 21 PASSED"
+
 echo ""
-echo "ALL 20 DEPLOY, ROLLBACK, WORKER-TOGGLE, MIGRATION-SAFETY, DB-IDENTITY, SSM ACTIVE-GUARD, QUEUE-RECOVERY & RUNNER-WIRING TEST CASES PASSED!"
+echo "ALL 21 DEPLOY, ROLLBACK, WORKER-TOGGLE, MIGRATION-SAFETY, DB-IDENTITY, SSM ACTIVE-GUARD, QUEUE-RECOVERY, RUNNER-WIRING & HOTFIX-56 TEST CASES PASSED!"
