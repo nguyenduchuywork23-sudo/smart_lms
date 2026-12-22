@@ -8,7 +8,11 @@ Tài liệu này mô tả kiến trúc triển khai tự động (**Continuous D
 
 ### 1.1. `sudo -n docker` cho mọi lệnh Docker CLI trực tiếp & giữ nguyên `compose.sh`
 - **100% lệnh Docker CLI trực tiếp** (`inspect`, `image inspect`, `pull`, `tag`, `rmi`, `image prune`, `login`) đi qua wrapper duy nhất `docker_cmd() { sudo -n docker "$@"; }`.
-- Wrapper `/home/ubuntu/.config/smartlms/compose.sh` được gọi trực tiếp dưới quyền `ubuntu` (không bọc `sudo`).
+- Wrapper `/home/ubuntu/.config/smartlms/compose.sh` được gọi trực tiếp dưới quyền `ubuntu` (không bọc `sudo`). Bên trong `compose.sh` trên EC2, lệnh `sudo` gọi `docker compose` **bắt buộc** giữ lại hai biến môi trường điều khiển Worker bằng `--preserve-env=ENABLE_GITEA_AUTOGRADE,COMPOSE_PROFILES`:
+  ```bash
+  exec sudo -n --preserve-env=ENABLE_GITEA_AUTOGRADE,COMPOSE_PROFILES docker compose ...
+  ```
+  Nếu thiếu `--preserve-env`, `sudo` sẽ xóa `ENABLE_GITEA_AUTOGRADE` và `COMPOSE_PROFILES` khiến Worker khởi động sai trạng thái Auto-Grader.
 
 ### 1.2. Unified `EXIT`/`TERM`/`INT` Rollback + Persisted Interrupted-Deploy Recovery (`--recover-interrupted`)
 - **`set -Eeuo pipefail` + Unified `on_exit_handler()`**: Bắt trọn vẹn mọi lối thoát lỗi — bao gồm cả `die()` bên trong hàm con/nhánh `if`, lệnh con thất bại, và tín hiệu hủy `SIGTERM`/`SIGINT` từ AWS SSM. Bên trong `rollback_on_failure()`, khóa `trap '' TERM INT` để quá trình rollback không bị cắt ngang giữa chừng.
