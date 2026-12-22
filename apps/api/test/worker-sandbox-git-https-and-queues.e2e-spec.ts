@@ -11,10 +11,12 @@ import {
   AcademicWorkflowType,
   CurriculumUnlockTriggerReason,
   GlobalRole,
+  LMS_MINIO_BUCKETS,
   TelemetryRollupMode,
   UserStatus,
 } from '@smart-lms/shared';
 import type { ApiSchemas } from '@smart-lms/shared/generated';
+import { StorageService } from '../src/modules/storage/storage.service';
 import { QueuesProducerService } from '../src/queues';
 import type { WorkerHealthService as WorkerHealthServiceType } from '../src/worker.module';
 import {
@@ -597,5 +599,72 @@ describe('PR #10 Hardening E2E: Student Git HTTPS Clone/Push, Multi-Layer Node 2
 
     const snapshots = await producer.inspectAllQueues();
     expect(snapshots).toHaveLength(5);
+
+    // 5. Verify real MinIO backup artifact produced by SYSTEM_BACKUP_SNAPSHOT worker job
+    const completedBackupJob = await producer
+      .getQueue('academic-workflows')
+      .getJob(String(wfBackupJob.id));
+    const returnVal = (completedBackupJob?.returnvalue ?? {}) as {
+      readonly artifactKey?: string;
+      readonly sizeBytes?: number;
+      readonly backupId?: string;
+    };
+    expect(returnVal.artifactKey).toBeTruthy();
+    expect((returnVal.sizeBytes ?? 0) > 0).toBe(true);
+
+    const storage = ctx.app.get(StorageService);
+    const artifactKey = returnVal.artifactKey!;
+    const slashIdx = artifactKey.indexOf('/');
+    const artifactBucket =
+      slashIdx > 0 ? artifactKey.slice(0, slashIdx) : LMS_MINIO_BUCKETS.PROCTORING;
+    const artifactObjectKey = slashIdx > 0 ? artifactKey.slice(slashIdx + 1) : artifactKey;
+    const stream = await storage.getObjectStream(artifactBucket, artifactObjectKey);
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const rawJson = Buffer.concat(chunks).toString('utf8');
+    const parsedArtifact = JSON.parse(rawJson) as {
+      readonly backupId: string;
+      readonly userCounts: Record<string, number>;
+      readonly settings: ReadonlyArray<{ readonly key: string; readonly isSecret: boolean; readonly valueJson: unknown }>;
+      readonly terms: unknown[];
+      readonly departments: unknown[];
+      readonly courses: unknown[];
+      readonly sections: unknown[];
+    };
+    expect(parsedArtifact.backupId).toBeTruthy();
+    expect(parsedArtifact.userCounts).toBeDefined();
+    expect(Array.isArray(parsedArtifact.terms)).toBe(true);
+    expect(Array.isArray(parsedArtifact.departments)).toBe(true);
+    expect(Array.isArray(parsedArtifact.courses)).toBe(true);
+    expect(Array.isArray(parsedArtifact.sections)).toBe(true);
+    for (const s of parsedArtifact.settings) {
+      if (s.isSecret) {
+        expect(s.valueJson).toBe('[REDACTED_SECRET]');
+      }
+    }
+    expect(rawJson).not.toContain('__aes256gcm');
+    if (process.env.GITEA_ADMIN_TOKEN) {
+      expect(rawJson).not.toContain(process.env.GITEA_ADMIN_TOKEN);
+    }
+
+    // Verify GET /sysadmin/backups/:jobId rejects non-backup AT_RISK_SCAN job with 404
+    const sysAdminSession = await loginPrivilegedWith2fa(ctx, 'sysadmin@lms.edu');
+    try {
+      const backupStatusRes = await request(ctx.app.getHttpServer())
+        .get(`/api/v1/sysadmin/backups/${encodeURIComponent(String(wfBackupJob.id))}`)
+        .set('Authorization', `Bearer ${sysAdminSession.accessToken}`)
+        .expect(200);
+      expect(backupStatusRes.body.status).toBe('COMPLETED');
+      expect(backupStatusRes.body.artifactKey).toBe(returnVal.artifactKey);
+
+      await request(ctx.app.getHttpServer())
+        .get(`/api/v1/sysadmin/backups/${encodeURIComponent(String(wfAtRiskJob.id))}`)
+        .set('Authorization', `Bearer ${sysAdminSession.accessToken}`)
+        .expect(404);
+    } finally {
+      await resetUserTotpToUnenrolled(ctx.prisma, 'sysadmin@lms.edu');
+    }
   }, 45_000);
 });

@@ -1,5 +1,6 @@
 import { Job } from 'bullmq';
 import { AcademicWorkflowType } from '@smart-lms/shared';
+import { RedisService } from '../../common';
 import { StorageService } from '../../modules/storage/storage.service';
 import { PrismaService } from '../../prisma';
 import { QueuesProducerService } from '../queues-producer.service';
@@ -132,8 +133,10 @@ describe('evaluateAtRiskStudentsForSection (US-030 Early Warning Detector)', () 
       assignment: {
         findUnique: jest.fn().mockResolvedValue({
           id: asgnId,
+          sectionId,
           title: 'Lab 4',
           dueDate: dueSoon,
+          isPublished: true,
         }),
       },
       courseEnrollment: {
@@ -229,5 +232,100 @@ describe('evaluateAtRiskStudentsForSection (US-030 Early Warning Detector)', () 
       workflowType: AcademicWorkflowType.DEADLINE_NUDGE,
       processedCount: 0,
     });
+  });
+
+  it('never creates reminders for missing, cross-section, or errored assignments and deduplicates concurrent AuditLog writes via Redis setNx', async () => {
+    const asgnId = '22222222-2222-4222-8222-222222222222';
+    const otherSectionId = '99999999-9999-4999-8999-999999999999';
+    const stuId = '33333333-3333-4333-8333-333333333333';
+    const dueSoon = new Date(Date.now() + 4 * 3_600_000);
+
+    const redisLocks = new Set<string>();
+    const mockRedis = {
+      setNx: jest.fn(async (k: string) => {
+        if (redisLocks.has(k)) return false;
+        redisLocks.add(k);
+        return true;
+      }),
+      del: jest.fn(async (k: string) => (redisLocks.delete(k) ? 1 : 0)),
+    } as unknown as RedisService;
+
+    const auditCreateMock = jest.fn(async () => ({ id: 'audit-1' }));
+    const assignmentFindMock = jest.fn();
+    const mockPrisma = {
+      assignment: { findUnique: assignmentFindMock },
+      courseEnrollment: { findMany: jest.fn().mockResolvedValue([{ userId: stuId }]) },
+      submission: { findMany: jest.fn().mockResolvedValue([]) },
+      auditLog: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: auditCreateMock,
+      },
+    } as unknown as PrismaService;
+
+    const processor = new AcademicWorkflowsProcessor(
+      mockPrisma,
+      {} as StorageService,
+      undefined,
+      mockRedis,
+    );
+
+    const job = {
+      name: 'workflow:deadline_nudge',
+      attemptsMade: 0,
+      data: {
+        workflowType: AcademicWorkflowType.DEADLINE_NUDGE,
+        sectionId,
+        assignmentId: asgnId,
+        hoursRemaining: 24,
+      },
+    } as unknown as Job<never>;
+
+    // 1. Missing assignment -> 0 reminders
+    assignmentFindMock.mockResolvedValueOnce(null);
+    const missingRes = await processor.process(job);
+    expect(missingRes).toMatchObject({ processedCount: 0 });
+    expect(auditCreateMock).not.toHaveBeenCalled();
+
+    // 2. Assignment in different section -> 0 reminders
+    assignmentFindMock.mockResolvedValueOnce({
+      id: asgnId,
+      sectionId: otherSectionId,
+      title: 'Wrong Section Lab',
+      dueDate: dueSoon,
+      isPublished: true,
+    });
+    const crossSecRes = await processor.process(job);
+    expect(crossSecRes).toMatchObject({ processedCount: 0 });
+    expect(auditCreateMock).not.toHaveBeenCalled();
+
+    // 3. DB query error -> propagates (fail-closed)
+    assignmentFindMock.mockRejectedValueOnce(new Error('DB connection dropped'));
+    await expect(processor.process(job)).rejects.toThrow('DB connection dropped');
+    expect(auditCreateMock).not.toHaveBeenCalled();
+
+    // 4. Two concurrent DEADLINE_NUDGE runs -> atomic Redis setNx ensures strictly 1 AuditLog write
+    assignmentFindMock.mockResolvedValue({
+      id: asgnId,
+      sectionId,
+      title: 'Concurrent Lab',
+      dueDate: dueSoon,
+      isPublished: true,
+    });
+    const [c1, c2] = await Promise.all([processor.process(job), processor.process(job)]);
+    const totalCreated =
+      ('processedCount' in c1 ? c1.processedCount : 0) +
+      ('processedCount' in c2 ? c2.processedCount : 0);
+    expect(totalCreated).toBe(1);
+    expect(auditCreateMock).toHaveBeenCalledTimes(1);
+
+    // 5. If DB create throws on first attempt, Redis lock is released so retry succeeds
+    redisLocks.clear();
+    auditCreateMock.mockRejectedValueOnce(new Error('Transient DB write error'));
+    await expect(processor.process(job)).rejects.toThrow('Transient DB write error');
+    expect(redisLocks.size).toBe(0);
+
+    auditCreateMock.mockResolvedValueOnce({ id: 'audit-retry-ok' });
+    const retryRes = await processor.process(job);
+    expect(retryRes).toMatchObject({ processedCount: 1 });
   });
 });

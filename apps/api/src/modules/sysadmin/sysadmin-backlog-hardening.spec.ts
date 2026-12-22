@@ -1,3 +1,4 @@
+import * as crypto from 'crypto';
 import { NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { SettingCategory as PrismaSettingCategory } from '@prisma/client';
 import { AcademicWorkflowType, AuthTokenScope, GlobalRole, SettingCategory } from '@smart-lms/shared';
@@ -9,10 +10,13 @@ import {
   encryptSettingSecretPayload,
   isEncryptedSettingEnvelope,
   RedisService,
+  resolveSettingsEncryptionKey,
 } from '../../common';
 import { PrismaService } from '../../prisma';
 import { QueuesProducerService } from '../../queues';
+import { AcademicWorkflowsProcessor } from '../../queues/processors/academic-workflows.processor';
 import { GiteaApiService } from '../gitea/gitea-api.service';
+import { StorageService } from '../storage/storage.service';
 import { SysAdminSettingsService } from './sysadmin-settings.service';
 import { SysAdminService } from './sysadmin.service';
 
@@ -110,13 +114,40 @@ describe('US-010 (gitea.adminToken AES-256-GCM) & US-011 (Async Worker Backup) H
         }
       }
 
-      // Also exercise crypto helpers directly for coverage
+      // Also exercise crypto helpers directly for coverage + fail-closed production key guard
       const env = encryptSettingSecretPayload({ token: 'abc12345' });
       expect(decryptSettingSecretPayload(env)).toEqual({ token: 'abc12345' });
       expect(decryptSettingSecretPayload(null)).toBeNull();
       expect(constantTimeEqualHex('aabb', 'aabb')).toBe(true);
       expect(constantTimeEqualHex('aabb', 'aabc')).toBe(false);
       expect(constantTimeEqualHex('', '')).toBe(false);
+
+      // Fail-closed production AES key check (rejects missing, short, or dev default keys)
+      expect(() =>
+        resolveSettingsEncryptionKey({ NODE_ENV: 'production' }),
+      ).toThrow(/SETTINGS_ENCRYPTION_KEY_MISSING_IN_PRODUCTION/);
+      expect(() =>
+        resolveSettingsEncryptionKey({
+          NODE_ENV: 'production',
+          SETTINGS_ENCRYPTION_KEY: 'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210',
+        }),
+      ).toThrow(/SETTINGS_ENCRYPTION_KEY_MISSING_IN_PRODUCTION/);
+      expect(() =>
+        resolveSettingsEncryptionKey({
+          NODE_ENV: 'production',
+          SETTINGS_ENCRYPTION_KEY: 'too-short-key',
+        }),
+      ).toThrow(/SETTINGS_ENCRYPTION_KEY_MISSING_IN_PRODUCTION/);
+      const prodKey = crypto.randomBytes(32).toString('hex');
+      expect(
+        resolveSettingsEncryptionKey({
+          NODE_ENV: 'production',
+          SETTINGS_ENCRYPTION_KEY: prodKey,
+        }),
+      ).toBe(prodKey);
+      // Rollback safety: encrypted DB envelope has no cleartext `.token` field so pre-PR#16 code
+      // safely falls back to GITEA_ADMIN_TOKEN env / bootstrap file without crashing or leaking
+      expect((env as unknown as Record<string, unknown>).token).toBeUndefined();
     });
   });
 
@@ -159,10 +190,11 @@ describe('US-010 (gitea.adminToken AES-256-GCM) & US-011 (Async Worker Backup) H
           expect.objectContaining({ jobId: `backup-snapshot-${res.backupId}` }),
         );
 
-        // Status polling: COMPLETED
+        // Status polling: COMPLETED (must verify workflowType === SYSTEM_BACKUP_SNAPSHOT)
         getJobMock.mockResolvedValueOnce({
           id: res.jobId,
           attemptsMade: 1,
+          data: { workflowType: AcademicWorkflowType.SYSTEM_BACKUP_SNAPSHOT },
           getState: jest.fn().mockResolvedValue('completed'),
           returnvalue: {
             artifactKey: `${res.bucket}/${res.objectKey}`,
@@ -184,6 +216,7 @@ describe('US-010 (gitea.adminToken AES-256-GCM) & US-011 (Async Worker Backup) H
         getJobMock.mockResolvedValueOnce({
           id: 'job-failed',
           attemptsMade: 3,
+          data: { workflowType: AcademicWorkflowType.SYSTEM_BACKUP_SNAPSHOT },
           getState: jest.fn().mockResolvedValue('failed'),
           returnvalue: null,
           failedReason: 'MinIO unreachable',
@@ -193,10 +226,90 @@ describe('US-010 (gitea.adminToken AES-256-GCM) & US-011 (Async Worker Backup) H
         expect(failedStatus.status).toBe('FAILED');
         expect(failedStatus.failedReason).toBe('MinIO unreachable');
 
+        // Status polling: non-backup workflow job in same queue MUST return 404
+        getJobMock.mockResolvedValueOnce({
+          id: 'at-risk-job-1',
+          attemptsMade: 1,
+          data: { workflowType: AcademicWorkflowType.AT_RISK_SCAN },
+          getState: jest.fn().mockResolvedValue('completed'),
+        });
+        await expect(sysAdminService.getBackupJobStatus('at-risk-job-1')).rejects.toThrow(
+          NotFoundException,
+        );
+
         // Status polling: missing job -> 404
         getJobMock.mockResolvedValueOnce(null);
         await expect(sysAdminService.getBackupJobStatus('missing-job')).rejects.toThrow(
           NotFoundException,
+        );
+
+        // Verify worker backup artifact includes userCounts & catalog and redacts all secret settings
+        let capturedArtifact: Record<string, unknown> | undefined;
+        const workerPrisma = {
+          systemSetting: {
+            findMany: jest.fn().mockResolvedValue([
+              {
+                key: 'gitea.adminToken',
+                category: PrismaSettingCategory.GITEA,
+                isSecret: true,
+                description: 'Gitea token',
+                updatedAt: new Date('2026-12-22T00:00:00Z'),
+                valueJson: encryptSettingSecretPayload({ token: 'SUPER_SECRET_SHOULD_NEVER_EXPORT' }),
+              },
+              {
+                key: 'storage.maxUploadSizeMb',
+                category: PrismaSettingCategory.STORAGE,
+                isSecret: false,
+                description: 'Limit',
+                updatedAt: new Date('2026-12-22T00:00:00Z'),
+                valueJson: { maxMb: 100 },
+              },
+            ]),
+          },
+          academicTerm: { findMany: jest.fn().mockResolvedValue([{ code: '2026-FALL' }]) },
+          department: { findMany: jest.fn().mockResolvedValue([{ code: 'CS' }]) },
+          course: { findMany: jest.fn().mockResolvedValue([{ code: 'CS301' }]) },
+          courseSection: { findMany: jest.fn().mockResolvedValue([{ sectionCode: 'CS301-01' }]) },
+          user: {
+            groupBy: jest.fn().mockResolvedValue([
+              { role: 'STUDENT', _count: { _all: 12 } },
+              { role: 'TEACHER', _count: { _all: 2 } },
+            ]),
+          },
+          auditLog: { create: jest.fn().mockResolvedValue({}) },
+        } as unknown as PrismaService;
+        const workerStorage = {
+          putJsonSnapshot: jest.fn(async (bucket: string, key: string, payload: Record<string, unknown>) => {
+            capturedArtifact = payload;
+            return { bucket, key, byteLength: Buffer.byteLength(JSON.stringify(payload)) };
+          }),
+        } as unknown as StorageService;
+        const workerProc = new AcademicWorkflowsProcessor(workerPrisma, workerStorage);
+        await workerProc.process({
+          name: 'workflow:system_backup_snapshot',
+          attemptsMade: 0,
+          data: {
+            workflowType: AcademicWorkflowType.SYSTEM_BACKUP_SNAPSHOT,
+            backupId: res.backupId,
+            requestedByUserId: sysAdminActor.sub,
+            targetBucket: res.bucket,
+            targetObjectKey: res.objectKey,
+            triggeredAtIso: res.createdAt,
+          },
+        } as never);
+
+        expect(capturedArtifact).toMatchObject({
+          backupId: res.backupId,
+          userCounts: [
+            { role: 'STUDENT', count: 12 },
+            { role: 'TEACHER', count: 2 },
+          ],
+          counts: { settings: 2, terms: 1, departments: 1, courses: 1, sections: 1 },
+        });
+        expect(JSON.stringify(capturedArtifact)).not.toContain('SUPER_SECRET_SHOULD_NEVER_EXPORT');
+        expect(JSON.stringify(capturedArtifact)).not.toContain('__aes256gcm');
+        expect((capturedArtifact?.settings as Array<{ valueJson: unknown }>)[0]?.valueJson).toBe(
+          '[REDACTED_SECRET]',
         );
 
         // Enqueue error -> 503 ServiceUnavailableException + audit failure log

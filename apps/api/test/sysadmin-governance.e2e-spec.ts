@@ -146,6 +146,36 @@ describe('EPIC 3 — SysAdmin Settings, BullMQ Recovery, Immutable Audit Explore
         .expect(200);
       expect(statusRes.body.jobId).toBe(backup.jobId);
       expect(['QUEUED', 'ACTIVE', 'COMPLETED']).toContain(statusRes.body.status);
+
+      // Unknown backup job ID returns 404
+      await request(ctx.app.getHttpServer())
+        .get('/api/v1/sysadmin/backups/non-existent-backup-job')
+        .set('Authorization', `Bearer ${sysAdmin.accessToken}`)
+        .expect(404);
+
+      // Unrelated academic-workflows job ID (non-SYSTEM_BACKUP_SNAPSHOT) MUST also return 404
+      const queueMonitor = ctx.app.get(QueueMonitorService);
+      const academicQueue = queueMonitor.getQueueInstance('academic-workflows');
+      const nonBackupJobId = `non-backup-${crypto.randomUUID().slice(0, 8)}`;
+      const nonBackupJob = await academicQueue.add(
+        'AT_RISK_SCAN',
+        { workflowType: 'AT_RISK_SCAN', triggeredAtIso: new Date().toISOString() },
+        { jobId: nonBackupJobId, delay: 60_000 },
+      );
+      try {
+        await request(ctx.app.getHttpServer())
+          .get(`/api/v1/sysadmin/backups/${encodeURIComponent(nonBackupJobId)}`)
+          .set('Authorization', `Bearer ${sysAdmin.accessToken}`)
+          .expect(404);
+      } finally {
+        await nonBackupJob.remove().catch(() => undefined);
+      }
+
+      // Non-SYSADMIN (ADMIN) receives 403 on backup status endpoint
+      await request(ctx.app.getHttpServer())
+        .get(`/api/v1/sysadmin/backups/${encodeURIComponent(backup.jobId)}`)
+        .set('Authorization', `Bearer ${admin.accessToken}`)
+        .expect(403);
     });
 
     it('lists all 5 BullMQ queues, retries a synthetic failed job, and logs SYSADMIN_QUEUE_JOB_RETRY', async () => {

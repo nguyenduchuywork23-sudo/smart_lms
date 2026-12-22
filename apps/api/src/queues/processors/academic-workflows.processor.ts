@@ -13,6 +13,7 @@ import {
   SectionRole,
   SubmissionStatus,
 } from '@smart-lms/shared';
+import { RedisService } from '../../common';
 import { buildDoubleBlindPeerReviewPairs } from '../../modules/peer-review/peer-review-matcher.util';
 import { StorageService } from '../../modules/storage/storage.service';
 import { PrismaService } from '../../prisma';
@@ -140,8 +141,71 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
     private readonly prisma: PrismaService,
     private readonly storageService: StorageService,
     @Optional() private readonly queuesProducer?: QueuesProducerService,
+    @Optional() private readonly redisService?: RedisService,
   ) {
     super();
+  }
+
+  /**
+   * Concurrency- and retry-safe idempotent AuditLog writer:
+   * 1) Acquires an atomic Redis SET NX EX key (when RedisService is injected) so two
+   *    simultaneous workers/retries cannot both pass the check.
+   * 2) Verifies PostgreSQL `AuditLog(action, targetId)` to preserve idempotency across
+   *    Redis restarts/evictions.
+   * 3) Releases the Redis claim if the DB write throws so genuine retries recover cleanly.
+   */
+  private async recordIdempotentWorkflowAudit(params: {
+    readonly action: string;
+    readonly targetEntity: string;
+    readonly dedupeKey: string;
+    readonly afterJson: Record<string, unknown>;
+  }): Promise<boolean> {
+    if (!this.prisma.auditLog?.create) {
+      return true;
+    }
+
+    const lockKey = `dedupe:workflow:${params.action}:${params.dedupeKey}`;
+    let claimedRedisLock = false;
+    if (this.redisService) {
+      const claimed = await this.redisService.setNx(lockKey, '1', 86_400);
+      if (!claimed) {
+        return false;
+      }
+      claimedRedisLock = true;
+    }
+
+    try {
+      const existing = this.prisma.auditLog.findFirst
+        ? await this.prisma.auditLog.findFirst({
+            where: {
+              action: params.action,
+              targetId: params.dedupeKey,
+            },
+            select: { id: true },
+          })
+        : null;
+
+      if (existing) {
+        return false;
+      }
+
+      await this.prisma.auditLog.create({
+        data: {
+          actorId: null,
+          actorRole: GlobalRole.SYSADMIN,
+          action: params.action,
+          targetEntity: params.targetEntity,
+          targetId: params.dedupeKey,
+          afterJson: params.afterJson as never,
+        },
+      });
+      return true;
+    } catch (err: unknown) {
+      if (claimedRedisLock && this.redisService) {
+        await this.redisService.del(lockKey).catch(() => undefined);
+      }
+      throw err;
+    }
   }
 
   async process(
@@ -349,41 +413,19 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
           }
         }
 
-        if (this.prisma.auditLog?.create) {
-          const alreadyLogged = this.prisma.auditLog.findFirst
-            ? await this.prisma.auditLog
-                .findFirst({
-                  where: {
-                    action: 'AT_RISK_LEARNER_FLAGGED',
-                    targetId: finding.dedupeKey,
-                  },
-                  select: { id: true },
-                })
-                .catch(() => null)
-            : null;
-
-          if (!alreadyLogged) {
-            await this.prisma.auditLog
-              .create({
-                data: {
-                  actorId: null,
-                  actorRole: GlobalRole.SYSADMIN,
-                  action: 'AT_RISK_LEARNER_FLAGGED',
-                  targetEntity: 'CourseSection',
-                  targetId: finding.dedupeKey,
-                  afterJson: {
-                    sectionId: section.id,
-                    studentId: finding.studentId,
-                    inactiveDays: finding.inactiveDays,
-                    reasons: finding.reasons,
-                    dedupeKey: finding.dedupeKey,
-                    deliveryMode: 'AUDIT_TRAIL_ONLY',
-                  },
-                },
-              })
-              .catch(() => undefined);
-          }
-        }
+        await this.recordIdempotentWorkflowAudit({
+          action: 'AT_RISK_LEARNER_FLAGGED',
+          targetEntity: 'CourseSection',
+          dedupeKey: finding.dedupeKey,
+          afterJson: {
+            sectionId: section.id,
+            studentId: finding.studentId,
+            inactiveDays: finding.inactiveDays,
+            reasons: finding.reasons,
+            dedupeKey: finding.dedupeKey,
+            deliveryMode: 'AUDIT_TRAIL_ONLY',
+          },
+        });
       }
 
       // Enqueue deduplicated DEADLINE_NUDGE jobs (1 job per section + assignment + UTC day)
@@ -441,15 +483,27 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
     const dateBucket = now.toISOString().slice(0, 10);
     const windowMs = Math.max(1, hoursRemaining) * 3_600_000;
 
-    const [assignment, enrollments, submissionRows] = await Promise.all([
-      this.prisma.assignment?.findUnique
-        ? this.prisma.assignment
-            .findUnique({
-              where: { id: assignmentId },
-              select: { id: true, title: true, dueDate: true },
-            })
-            .catch(() => null)
-        : Promise.resolve(null),
+    // Fail-closed: DB query errors MUST throw; missing/unpublished/cross-section assignments MUST NOT create reminders
+    const assignment = await this.prisma.assignment.findUnique({
+      where: { id: assignmentId },
+      select: {
+        id: true,
+        sectionId: true,
+        title: true,
+        dueDate: true,
+        isPublished: true,
+      },
+    });
+
+    if (!assignment || assignment.sectionId !== sectionId || assignment.isPublished === false) {
+      return {
+        workflowType: AcademicWorkflowType.DEADLINE_NUDGE,
+        processedCount: 0,
+        summary: `Skipped deadline nudge: assignment ${assignmentId} not found, unpublished, or outside section ${sectionId}`,
+      };
+    }
+
+    const [enrollments, submissionRows] = await Promise.all([
       this.prisma.courseEnrollment.findMany({
         where: {
           sectionId,
@@ -482,54 +536,31 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
       if (sub && sub.latestAttemptNumber > 0) {
         return false;
       }
-      if (assignment?.dueDate) {
-        const personalDue = sub?.effectiveDueDate ?? assignment.dueDate;
-        const remainingMs = personalDue.getTime() - now.getTime();
-        if (remainingMs <= 0 || remainingMs > windowMs) {
-          return false;
-        }
-      }
-      return true;
+      const personalDue = sub?.effectiveDueDate ?? assignment.dueDate;
+      const remainingMs = personalDue.getTime() - now.getTime();
+      return remainingMs > 0 && remainingMs <= windowMs;
     });
 
     let recordedCount = 0;
     for (const student of pendingStudents) {
       const dedupeKey = `deadline-nudge-${sectionId}-${assignmentId}-${student.userId}-${dateBucket}`;
-      if (this.prisma.auditLog?.create) {
-        const alreadyLogged = this.prisma.auditLog.findFirst
-          ? await this.prisma.auditLog
-              .findFirst({
-                where: {
-                  action: 'DEADLINE_NUDGE_RECORDED',
-                  targetId: dedupeKey,
-                },
-                select: { id: true },
-              })
-              .catch(() => null)
-          : null;
-        if (alreadyLogged) {
-          continue;
-        }
-        await this.prisma.auditLog.create({
-          data: {
-            actorId: null,
-            actorRole: GlobalRole.SYSADMIN,
-            action: 'DEADLINE_NUDGE_RECORDED',
-            targetEntity: 'Assignment',
-            targetId: dedupeKey,
-            afterJson: {
-              sectionId,
-              assignmentId,
-              assignmentTitle: assignment?.title ?? null,
-              studentId: student.userId,
-              hoursRemaining,
-              dedupeKey,
-              deliveryMode: 'AUDIT_TRAIL_ONLY',
-            },
-          },
-        });
+      const recorded = await this.recordIdempotentWorkflowAudit({
+        action: 'DEADLINE_NUDGE_RECORDED',
+        targetEntity: 'Assignment',
+        dedupeKey,
+        afterJson: {
+          sectionId,
+          assignmentId,
+          assignmentTitle: assignment.title,
+          studentId: student.userId,
+          hoursRemaining,
+          dedupeKey,
+          deliveryMode: 'AUDIT_TRAIL_ONLY',
+        },
+      });
+      if (recorded) {
+        recordedCount += 1;
       }
-      recordedCount += 1;
     }
 
     return {
@@ -545,12 +576,18 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
     targetObjectKey?: string,
     backupId?: string,
   ): Promise<AcademicWorkflowJobResult & { readonly sizeBytes: number }> {
-    const [settings, terms, departments, courses, sections] = await Promise.all([
+    const [settings, terms, departments, courses, sections, userGroups] = await Promise.all([
       this.prisma.systemSetting.findMany({ orderBy: { key: 'asc' } }),
       this.prisma.academicTerm.findMany({ orderBy: { startDate: 'desc' } }),
       this.prisma.department.findMany({ orderBy: { code: 'asc' } }),
       this.prisma.course.findMany({ orderBy: { code: 'asc' } }),
       this.prisma.courseSection.findMany({ orderBy: { createdAt: 'desc' } }),
+      this.prisma.user?.groupBy
+        ? this.prisma.user.groupBy({
+            by: ['role'],
+            _count: { _all: true },
+          })
+        : Promise.resolve([]),
     ]);
 
     const maskedSettings = settings.map((s) => ({
@@ -562,13 +599,19 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
       valueJson: s.isSecret ? '[REDACTED_SECRET]' : s.valueJson,
     }));
 
+    const userCounts = userGroups.map((g) => ({
+      role: g.role,
+      count: g._count._all,
+    }));
+
     const timestampSlug = new Date().toISOString().replace(/[:.]/g, '-');
+    const resolvedBackupId = backupId ?? `snapshot-${timestampSlug}`;
     const bucket = targetBucket ?? LMS_MINIO_BUCKETS.CURRICULUM;
     const objectKey =
       targetObjectKey ?? `system-backups/metadata-snapshot-${timestampSlug}.json`;
 
     const snapshotResult = await this.storageService.putJsonSnapshot(bucket, objectKey, {
-      backupId: backupId ?? null,
+      backupId: resolvedBackupId,
       exportedAt: new Date().toISOString(),
       requestedByUserId: requestedByUserId ?? null,
       counts: {
@@ -578,6 +621,7 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
         courses: courses.length,
         sections: sections.length,
       },
+      userCounts,
       settings: maskedSettings,
       terms,
       departments,
@@ -591,9 +635,9 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
         actorRole: GlobalRole.SYSADMIN,
         action: 'SYSADMIN_BACKUP_SNAPSHOT_COMPLETED',
         targetEntity: 'SystemBackup',
-        targetId: backupId ?? snapshotResult.key,
+        targetId: resolvedBackupId,
         afterJson: {
-          backupId: backupId ?? null,
+          backupId: resolvedBackupId,
           bucket: snapshotResult.bucket,
           objectKey: snapshotResult.key,
           byteLength: snapshotResult.byteLength,

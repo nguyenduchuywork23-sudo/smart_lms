@@ -212,7 +212,13 @@ export class SysAdminService implements OnModuleDestroy {
 
     const queue = this.queuesProducer.getQueue(QUEUE_NAMES.ACADEMIC_WORKFLOWS);
     const job = await queue.getJob(jobId);
-    if (!job) {
+    const jobData =
+      job?.data && typeof job.data === 'object'
+        ? (job.data as Record<string, unknown>)
+        : null;
+    const isBackupJob =
+      jobData?.workflowType === AcademicWorkflowType.SYSTEM_BACKUP_SNAPSHOT;
+    if (!job || !isBackupJob) {
       throw new NotFoundException({
         errorCode: 'BACKUP_JOB_NOT_FOUND',
         message: `Backup snapshot job '${jobId}' was not found`,

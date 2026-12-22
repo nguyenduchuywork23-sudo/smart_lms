@@ -23,6 +23,7 @@ import {
   constantTimeEqualHex,
   encryptAes256Gcm,
   RedisService,
+  resolveSettingsEncryptionKey,
   sha256Hex,
 } from '../../common';
 import { PrismaService } from '../../prisma';
@@ -254,7 +255,14 @@ export class OAuthLinkingService {
           message: 'Active authenticated session is required to link an external OAuth2 account',
         });
       }
-      if (currentUser.scope !== AuthTokenScope.FULL) {
+      const requiresVerified2fa =
+        currentUser.role === GlobalRole.SYSADMIN ||
+        currentUser.role === GlobalRole.ADMIN ||
+        currentUser.tfaEnabled;
+      if (
+        currentUser.scope !== AuthTokenScope.FULL ||
+        (requiresVerified2fa && !currentUser.tfaVerified)
+      ) {
         throw new ForbiddenException({
           errorCode: 'TOTP_2FA_VERIFICATION_REQUIRED',
           message: 'Complete TOTP 2FA verification before linking an external OAuth2 provider',
@@ -355,17 +363,15 @@ export class OAuthLinkingService {
       });
     }
 
+    // Atomic single-use state consumption via Redis GETDEL (prevents concurrent callback race)
     const stateKey = `oauth:state:${trimmedState}`;
-    const storedState = await this.redisService.get(stateKey);
+    const storedState = await this.redisService.getdel(stateKey);
     if (!storedState) {
       throw new UnauthorizedException({
         errorCode: 'OAUTH_STATE_INVALID_OR_EXPIRED',
         message: 'OAuth2 state token is invalid, expired, or already consumed',
       });
     }
-
-    // Consume state strictly once before any provider exchange (fail-closed anti-replay)
-    await this.redisService.del(stateKey);
 
     let parsed: StoredOAuthState;
     try {
@@ -406,11 +412,16 @@ export class OAuthLinkingService {
 
     let explicitLinkUserId: string | undefined;
     if (parsed.intent === 'link') {
+      const linkRequiresVerified2fa =
+        currentUser?.role === GlobalRole.SYSADMIN ||
+        currentUser?.role === GlobalRole.ADMIN ||
+        Boolean(currentUser?.tfaEnabled);
       if (
         !parsed.linkUserId ||
         !currentUser?.sub ||
         currentUser.sub !== parsed.linkUserId ||
-        currentUser.scope !== AuthTokenScope.FULL
+        currentUser.scope !== AuthTokenScope.FULL ||
+        (linkRequiresVerified2fa && !currentUser.tfaVerified)
       ) {
         throw new ForbiddenException({
           errorCode: 'OAUTH_LINK_SESSION_MISMATCH',
@@ -447,10 +458,7 @@ export class OAuthLinkingService {
     }
 
     const normalizedEmail = profile.email.trim().toLowerCase();
-    const encKey =
-      process.env.SETTINGS_ENCRYPTION_KEY ??
-      process.env.TOTP_ENCRYPTION_KEY ??
-      'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210';
+    const encKey = resolveSettingsEncryptionKey();
 
     const accessTokenEnc = profile.accessToken
       ? JSON.stringify(encryptAes256Gcm(profile.accessToken, encKey))

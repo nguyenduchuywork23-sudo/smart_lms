@@ -19,6 +19,7 @@ import {
   createE2eTestApp,
   type E2eContext,
   extractCookieValue,
+  loginPrivilegedWith2fa,
   loginStandardUser,
   resetUserTotpToUnenrolled,
   SEEDED_PASSWORD,
@@ -231,6 +232,128 @@ describe('EPIC 2 — JWT Refresh Reuse Detection, OAuth2 2FA Gate, Mandatory TOT
         where: { id: ssoUser.id },
         data: { status: UserStatus.LOCKED },
       });
+    });
+
+    it('supports authenticated cookie-based cross-email Google account linking, enforces session mismatch + concurrent GETDEL single-use + mandatory TOTP', async () => {
+      // 1. Unauthenticated intent=link -> 401
+      await request(ctx.app.getHttpServer())
+        .get('/api/v1/auth/oauth/google?mode=json&intent=link')
+        .expect(401);
+
+      // 2. Pre-2FA ADMIN session cannot initiate intent=link -> 403
+      const preAuthAdmin = await request(ctx.app.getHttpServer())
+        .post('/api/v1/auth/login')
+        .send({ email: 'admin@lms.edu', password: SEEDED_PASSWORD })
+        .expect(200);
+      const preAuthAccess = extractCookieValue(
+        preAuthAdmin.headers['set-cookie'],
+        AUTH_ACCESS_COOKIE_NAME,
+      );
+      expect(preAuthAccess).toBeTruthy();
+      await request(ctx.app.getHttpServer())
+        .get('/api/v1/auth/oauth/google?mode=json&intent=link')
+        .set('Cookie', `${AUTH_ACCESS_COOKIE_NAME}=${preAuthAccess}`)
+        .expect(403);
+
+      // 3. Complete full TOTP 2FA login for ADMIN using browser cookie only (no Bearer header!)
+      const linkAdminEmail = `admin.link.${crypto.randomUUID().slice(0, 6)}@lms.edu`;
+      const adminSession = await loginPrivilegedWith2fa(ctx, 'admin@lms.edu');
+      const adminFullCookie = `${AUTH_ACCESS_COOKIE_NAME}=${adminSession.accessToken}`;
+
+      // Ensure ADMIN does not already have GOOGLE linked from previous test
+      const adminUser = await ctx.prisma.user.findUniqueOrThrow({ where: { email: 'admin@lms.edu' } });
+      await ctx.prisma.oAuthAccount.deleteMany({
+        where: { userId: adminUser.id, provider: 'GOOGLE' },
+      });
+
+      // 4. Session mismatch check: ADMIN initiates intent=link, STUDENT attempts callback -> 403
+      const mismatchStart = await request(ctx.app.getHttpServer())
+        .get('/api/v1/auth/oauth/google?mode=json&intent=link')
+        .set('Cookie', adminFullCookie)
+        .expect(200);
+      const mismatchStateNonce = extractCookieValue(
+        mismatchStart.headers['set-cookie'],
+        'slms_oauth_state',
+      );
+      expect(mismatchStateNonce).toBeTruthy();
+
+      const studentLogin = await request(ctx.app.getHttpServer())
+        .post('/api/v1/auth/login')
+        .send({ email: 'student1@lms.edu', password: SEEDED_PASSWORD })
+        .expect(200);
+      const studentCookie = `${AUTH_ACCESS_COOKIE_NAME}=${studentLogin.body.accessToken}`;
+
+      mockedOAuthProfile = {
+        providerAccountId: `google-mismatch-${crypto.randomUUID().slice(0, 6)}`,
+        email: linkAdminEmail,
+        emailVerified: true,
+        fullName: 'External Google Identity',
+        accessToken: 'ext-tok',
+      };
+
+      const mismatchRes = await request(ctx.app.getHttpServer())
+        .get(
+          `/api/v1/auth/oauth/google/callback?code=ext-code&state=${mismatchStart.body.state}&format=json`,
+        )
+        .set('Cookie', `${studentCookie}; slms_oauth_state=${mismatchStateNonce}`)
+        .expect(403);
+      expect(mismatchRes.body.errorCode).toBe('OAUTH_LINK_SESSION_MISMATCH');
+
+      // 5. Valid authenticated cookie-only cross-email link + concurrent GETDEL single-use check
+      const linkStart = await request(ctx.app.getHttpServer())
+        .get('/api/v1/auth/oauth/google?mode=json&intent=link')
+        .set('Cookie', adminFullCookie)
+        .expect(200);
+      const linkStateNonce = extractCookieValue(
+        linkStart.headers['set-cookie'],
+        'slms_oauth_state',
+      );
+      expect(linkStateNonce).toBeTruthy();
+      const extGoogleSub = `google-cross-email-${crypto.randomUUID().slice(0, 8)}`;
+      const extGoogleEmail = `external.personal.${crypto.randomUUID().slice(0, 6)}@gmail.com`;
+      mockedOAuthProfile = {
+        providerAccountId: extGoogleSub,
+        email: extGoogleEmail,
+        emailVerified: true,
+        fullName: 'Admin External Google',
+        accessToken: 'ext-tok-2',
+      };
+
+      const combinedCookieHeader = `${adminFullCookie}; slms_oauth_state=${linkStateNonce}`;
+      const [cbA, cbB] = await Promise.all([
+        request(ctx.app.getHttpServer())
+          .get(
+            `/api/v1/auth/oauth/google/callback?code=ext-code&state=${linkStart.body.state}&format=json`,
+          )
+          .set('Cookie', combinedCookieHeader),
+        request(ctx.app.getHttpServer())
+          .get(
+            `/api/v1/auth/oauth/google/callback?code=ext-code&state=${linkStart.body.state}&format=json`,
+          )
+          .set('Cookie', combinedCookieHeader),
+      ]);
+
+      const statuses = [cbA.status, cbB.status].sort((a, b) => a - b);
+      expect(statuses).toEqual([200, 401]);
+
+      const winner = cbA.status === 200 ? cbA : cbB;
+      // Mandatory TOTP gate MUST remain enforced after OAuth linking
+      expect([
+        AuthChallenge.TFA_SETUP_REQUIRED,
+        AuthChallenge.TFA_VERIFY_REQUIRED,
+      ]).toContain(winner.body.challenge);
+      expect(winner.body.user.tfaVerified).toBe(false);
+
+      const linkedRow = await ctx.prisma.oAuthAccount.findUnique({
+        where: {
+          provider_providerAccountId: {
+            provider: 'GOOGLE',
+            providerAccountId: extGoogleSub,
+          },
+        },
+      });
+      expect(linkedRow?.userId).toBe(adminUser.id);
+      expect(linkedRow?.providerEmail).toBe(extGoogleEmail);
     });
   });
 

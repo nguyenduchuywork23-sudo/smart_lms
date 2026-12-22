@@ -25,6 +25,11 @@ describe('OAuthLinkingService (US-006 Fail-Closed State, Browser Binding, Linkin
       redisStore.set(key, val);
     }),
     get: jest.fn(async (key: string) => redisStore.get(key) ?? null),
+    getdel: jest.fn(async (key: string) => {
+      const val = redisStore.get(key) ?? null;
+      redisStore.delete(key);
+      return val;
+    }),
     del: jest.fn(async (key: string) => {
       const existed = redisStore.delete(key);
       return existed ? 1 : 0;
@@ -125,6 +130,53 @@ describe('OAuthLinkingService (US-006 Fail-Closed State, Browser Binding, Linkin
     await expect(
       service.handleCallback('google', 'code', start3.state, meta, undefined, undefined, start3.browserNonce),
     ).rejects.toThrow(UnauthorizedException);
+  });
+
+  it('enforces atomic single-use GETDEL when two concurrent OAuth callbacks race with the same state', async () => {
+    const start = await service.buildAuthorizationRedirect('google');
+    (mockPrisma.oAuthAccount.findUnique as jest.Mock).mockResolvedValue(null);
+    (mockPrisma.user.findUnique as jest.Mock).mockResolvedValue({
+      id: '33333333-3333-4333-8333-333333333333',
+      email: 'student@lms.edu',
+      role: GlobalRole.STUDENT,
+      status: PrismaUserStatus.ACTIVE,
+      totpEnabled: false,
+      oauthAccounts: [],
+    });
+    (mockPrisma.oAuthAccount.create as jest.Mock).mockResolvedValue({ id: 'oa-race' });
+    (mockPrisma.user.update as jest.Mock).mockResolvedValue({
+      id: '33333333-3333-4333-8333-333333333333',
+      email: 'student@lms.edu',
+      role: GlobalRole.STUDENT,
+      status: PrismaUserStatus.ACTIVE,
+      totpEnabled: false,
+      oauthAccounts: [],
+    });
+    (mockTokenRotation.issueNewSession as jest.Mock).mockResolvedValue({
+      challenge: AuthChallenge.NONE,
+      accessToken: 'stu-jwt',
+      refreshTokenCookie: 'stu-rt',
+      expiresIn: 900,
+      user: { id: '33333333-3333-4333-8333-333333333333', role: GlobalRole.STUDENT, tfaVerified: false },
+    });
+
+    const profile = {
+      providerAccountId: 'google-race-1',
+      email: 'student@lms.edu',
+      emailVerified: true,
+    };
+
+    const [r1, r2] = await Promise.allSettled([
+      service.handleCallback('google', 'code', start.state, meta, undefined, profile, start.browserNonce),
+      service.handleCallback('google', 'code', start.state, meta, undefined, profile, start.browserNonce),
+    ]);
+
+    const fulfilled = [r1, r2].filter((r) => r.status === 'fulfilled');
+    const rejected = [r1, r2].filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(UnauthorizedException);
+    expect(mockRedis.getdel).toHaveBeenCalledTimes(2);
   });
 
   it('enforces auth + 2FA scope on intent=link, verifies callback session ownership, links cross-email account, and preserves TOTP gate', async () => {
