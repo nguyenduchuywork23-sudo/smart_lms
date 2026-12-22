@@ -72,4 +72,90 @@ describe('rubric-grade.calculator (US-026 Rubric Sum, Late Penalty & Course Fina
       }),
     ).toBe('A');
   });
+
+  it('handles explicitRawScore, unknown criterion negative guard, missing score error, and out-of-bounds rawScore', () => {
+    const fromExplicit = calculateRubricAndFinalGrade({
+      assignmentMaxScore: 100,
+      criteria,
+      explicitRawScore: 82.456,
+      latePenaltyPercent: 150, // clamped to 100%
+    });
+    expect(fromExplicit.rawScore).toBe(82.46);
+    expect(fromExplicit.latePenaltyApplied).toBe(100);
+    expect(fromExplicit.finalScore).toBe(0);
+    expect(fromExplicit.peerReviewScoreAvg).toBeNull();
+    expect(fromExplicit.normalizedBreakdown).toBeNull();
+
+    // Unknown criterion with negative points rejected
+    expect(() =>
+      calculateRubricAndFinalGrade({
+        assignmentMaxScore: 100,
+        criteria,
+        rubricBreakdown: [{ criterionId: 'unknown', pointsAwarded: -1 }],
+        latePenaltyPercent: 0,
+      }),
+    ).toThrow(BadRequestException);
+
+    // Unknown criterion with positive points allowed
+    expect(
+      calculateRubricAndFinalGrade({
+        assignmentMaxScore: 100,
+        criteria,
+        rubricBreakdown: [{ criterionId: 'extra', pointsAwarded: 5 }],
+        latePenaltyPercent: -10, // clamped to 0%
+      }),
+    ).toMatchObject({ rawScore: 5, latePenaltyApplied: 0, finalScore: 5 });
+
+    // Neither rubricBreakdown nor explicitRawScore supplied
+    expect(() =>
+      calculateRubricAndFinalGrade({
+        assignmentMaxScore: 100,
+        criteria,
+        latePenaltyPercent: 0,
+      }),
+    ).toThrow(BadRequestException);
+
+    // Out-of-bounds explicit rawScore
+    expect(() =>
+      calculateRubricAndFinalGrade({
+        assignmentMaxScore: 100,
+        criteria,
+        explicitRawScore: 105,
+        latePenaltyPercent: 0,
+      }),
+    ).toThrow(BadRequestException);
+    expect(() =>
+      calculateRubricAndFinalGrade({
+        assignmentMaxScore: 100,
+        criteria,
+        explicitRawScore: -5,
+        latePenaltyPercent: 0,
+      }),
+    ).toThrow(BadRequestException);
+  });
+
+  it('handles empty/zero-weight course rollups, gradingScale policy, and all default letter grade bands', () => {
+    expect(computeWeightedCourseFinalScore([])).toEqual({
+      finalScore: null,
+      letterGrade: null,
+    });
+    expect(
+      computeWeightedCourseFinalScore([{ finalScore: 50, maxScore: 0, weightPercent: 100 }]),
+    ).toEqual({ finalScore: null, letterGrade: null });
+    expect(
+      computeWeightedCourseFinalScore([{ finalScore: 80, maxScore: 100, weightPercent: 0 }]),
+    ).toEqual({ finalScore: 80, letterGrade: 'B-' });
+
+    expect(
+      deriveLetterGrade(78, { gradingScale: { A: 90, B: 80, invalid: 'x' } }),
+    ).toBe('C+');
+    expect(deriveLetterGrade(91)).toBe('A-');
+    expect(deriveLetterGrade(88)).toBe('B+');
+    expect(deriveLetterGrade(84)).toBe('B');
+    expect(deriveLetterGrade(81)).toBe('B-');
+    expect(deriveLetterGrade(77)).toBe('C+');
+    expect(deriveLetterGrade(72)).toBe('C');
+    expect(deriveLetterGrade(62)).toBe('D');
+    expect(deriveLetterGrade(40)).toBe('F');
+  });
 });

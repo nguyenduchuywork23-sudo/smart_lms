@@ -4,6 +4,7 @@ import {
   calculateSectionAttendanceRate,
   evaluateLessonCompletionState,
   mergeIntervalTuples,
+  parseWatchedRangesJson,
   scoreQuizAttemptServerSide,
   validateAndMergeHeartbeatInterval,
 } from './telemetry-calculators.util';
@@ -100,5 +101,108 @@ describe('telemetry-calculators.util (US-020 & US-021 Anti-Fast-Forward & Attend
 
     expect(calculateSectionAttendanceRate(4, 3)).toBe(75);
     expect(calculateSectionAttendanceRate(0, 0)).toBe(0);
+  });
+
+  it('covers parseWatchedRangesJson, invalid heartbeat intervals, completion states, and quiz edge cases', () => {
+    expect(parseWatchedRangesJson('not-an-array')).toEqual([]);
+    expect(
+      parseWatchedRangesJson([
+        'bad',
+        [0, -1],
+        [10, 5],
+        [0, 10],
+        [5, 20],
+        [30, 30],
+      ]),
+    ).toEqual([[0, 20]]);
+    expect(mergeIntervalTuples([])).toEqual([]);
+    expect(mergeIntervalTuples([[10, 10], [-5, 5]])).toEqual([]);
+
+    // Invalid heartbeat interval (endSec < startSec / negative)
+    expect(() =>
+      validateAndMergeHeartbeatInterval(
+        [],
+        0,
+        { startSec: 20, endSec: 10, currentPosSec: 10, playbackRate: 1.0 },
+        100,
+      ),
+    ).toThrow(BadRequestException);
+
+    // Null mediaDurationSec fallback (0s vs >0s)
+    expect(
+      validateAndMergeHeartbeatInterval(
+        [],
+        0,
+        { startSec: 0, endSec: 0, currentPosSec: 0, playbackRate: 1.0 },
+        null,
+      ).watchPercent,
+    ).toBe(0);
+    expect(
+      validateAndMergeHeartbeatInterval(
+        [],
+        0,
+        { startSec: 0, endSec: 10, currentPosSec: 10, playbackRate: 1.0 },
+        null,
+      ).watchPercent,
+    ).toBe(100);
+
+    // Completion states: IN_PROGRESS and NOT_STARTED and VIDEO without quiz
+    expect(
+      evaluateLessonCompletionState({
+        lessonType: LessonType.VIDEO,
+        requiredWatchPercent: 80,
+        minPassScore: null,
+        hasMediaAsset: true,
+        watchPercent: 40,
+        bestQuizScore: null,
+      }),
+    ).toEqual({
+      completionStatus: CompletionStatus.IN_PROGRESS,
+      attendanceCredited: false,
+    });
+    expect(
+      evaluateLessonCompletionState({
+        lessonType: LessonType.VIDEO,
+        requiredWatchPercent: 80,
+        minPassScore: null,
+        hasMediaAsset: true,
+        watchPercent: 0,
+        bestQuizScore: null,
+      }),
+    ).toEqual({
+      completionStatus: CompletionStatus.NOT_STARTED,
+      attendanceCredited: false,
+    });
+    expect(
+      evaluateLessonCompletionState({
+        lessonType: LessonType.QUIZ,
+        requiredWatchPercent: 80,
+        minPassScore: null,
+        hasMediaAsset: false,
+        watchPercent: 0,
+        bestQuizScore: 70,
+      }),
+    ).toEqual({
+      completionStatus: CompletionStatus.COMPLETED,
+      attendanceCredited: true,
+    });
+
+    // Quiz error branches & singular correctOptionId + default points=1
+    expect(() => scoreQuizAttemptServerSide(null, [])).toThrow(BadRequestException);
+    expect(() => scoreQuizAttemptServerSide({ questions: [] }, [])).toThrow(
+      BadRequestException,
+    );
+    expect(() =>
+      scoreQuizAttemptServerSide({ questions: [null, { id: '' }] }, []),
+    ).toThrow(BadRequestException);
+    const singleOpt = scoreQuizAttemptServerSide(
+      { questions: [{ id: 'q1', correctOptionId: 'a' }] },
+      [{ questionId: 'q1', selectedOptionIds: ['a'] }],
+    );
+    expect(singleOpt).toMatchObject({
+      scorePercent: 100,
+      earnedPoints: 1,
+      totalPoints: 1,
+    });
   });
 });

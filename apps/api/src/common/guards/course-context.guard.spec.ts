@@ -1,4 +1,10 @@
-import { ExecutionContext, ForbiddenException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ExecutionContext,
+  ForbiddenException,
+  NotFoundException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { EnrollmentStatus } from '@prisma/client';
 import { GlobalRole, SectionRole } from '@smart-lms/shared';
@@ -283,5 +289,226 @@ describe('CourseContextGuard (Layer 2 Anti-IDOR)', () => {
         ).ctx,
       ),
     ).resolves.toBe(true);
+  });
+
+  it('covers SYSADMIN block, missing user, invalid UUID, body/query extraction, cached map, allowAdminRead, role mismatch, and not found', async () => {
+    const TICKET_1 = '88888888-8888-4888-8888-888888888801';
+    const THREAD_1 = '88888888-8888-4888-8888-888888888802';
+    const ANN_1 = '88888888-8888-4888-8888-888888888803';
+    const PR_1 = '88888888-8888-4888-8888-888888888804';
+    const ADMIN_1 = '99999999-9999-4999-8999-999999999901';
+    const SYS_1 = '99999999-9999-4999-8999-999999999902';
+
+    const { guard: noUserGuard } = setupGuard(
+      { idSource: 'sectionId' },
+      {},
+    );
+    const noUserCtx = {
+      getHandler: () => ({}),
+      getClass: () => ({}),
+      switchToHttp: () => ({ getRequest: () => ({ params: {}, body: {}, query: {} }) }),
+    } as unknown as ExecutionContext;
+    await expect(noUserGuard.canActivate(noUserCtx)).rejects.toThrow(UnauthorizedException);
+
+    // SYSADMIN blocked
+    await expect(
+      noUserGuard.canActivate(
+        makeCtx({ sectionId: SECTION_101 }, { sub: SYS_1, role: GlobalRole.SYSADMIN }).ctx,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // Invalid UUID -> 400
+    await expect(
+      noUserGuard.canActivate(
+        makeCtx({ sectionId: 'not-a-uuid' }, { sub: TEACHER_A, role: GlobalRole.TEACHER }).ctx,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // allowAdminRead bypasses enrollment check
+    const { guard: adminGuard } = setupGuard(
+      { idSource: 'sectionId', allowAdminRead: true },
+      {},
+    );
+    const adminCall = makeCtx(
+      { sectionId: SECTION_101 },
+      { sub: ADMIN_1, role: GlobalRole.ADMIN },
+    );
+    await expect(adminGuard.canActivate(adminCall.ctx)).resolves.toBe(true);
+    expect(adminCall.req.courseContext).toEqual({
+      sectionId: SECTION_101,
+      sectionRole: SectionRole.TEACHER,
+    });
+
+    // Insufficient section role (STUDENT trying TEACHER-only endpoint)
+    const { guard: roleGuard } = setupGuard(
+      { idSource: 'sectionId', sectionRoles: [SectionRole.TEACHER] },
+      {
+        redisGet: jest.fn().mockResolvedValue(SectionRole.STUDENT),
+      },
+    );
+    await expect(
+      roleGuard.canActivate(
+        makeCtx({ sectionId: SECTION_101 }, { sub: STUDENT_A, role: GlobalRole.STUDENT }).ctx,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+
+    // Entity not found -> 404
+    const { guard: notFoundGuard } = setupGuard(
+      { idSource: 'ticketId' },
+      {
+        prisma: {
+          academicTicket: { findUnique: jest.fn().mockResolvedValue(null) } as never,
+        },
+      },
+    );
+    await expect(
+      notFoundGuard.canActivate(
+        makeCtx({ ticketId: TICKET_1 }, { sub: TEACHER_A, role: GlobalRole.TEACHER }).ctx,
+      ),
+    ).rejects.toThrow(NotFoundException);
+
+    // Resolve ticketId, threadId, annotationId, peerReviewId + Redis map cache hit + body/query extraction
+    const { guard: ticketGuard } = setupGuard(
+      { idSource: 'ticketId', sectionRoles: [SectionRole.TEACHER, SectionRole.STUDENT] },
+      {
+        redisGet: jest.fn().mockImplementation(async (k: string) =>
+          k.startsWith('ctx:enroll:') ? SectionRole.STUDENT : null,
+        ),
+        prisma: {
+          academicTicket: {
+            findUnique: jest.fn().mockResolvedValue({
+              sectionId: SECTION_101,
+              studentId: STUDENT_A,
+            }),
+          } as never,
+        },
+      },
+    );
+    await expect(
+      ticketGuard.canActivate(
+        makeCtx({ ticketId: TICKET_1 }, { sub: STUDENT_A, role: GlobalRole.STUDENT }).ctx,
+      ),
+    ).resolves.toBe(true);
+
+    const { guard: threadGuard } = setupGuard(
+      { idSource: 'threadId', sectionRoles: [SectionRole.TEACHER] },
+      {
+        redisGet: jest.fn().mockImplementation(async (k: string) =>
+          k.startsWith('ctx:enroll:') ? SectionRole.TEACHER : null,
+        ),
+        prisma: {
+          contextualThread: {
+            findUnique: jest.fn().mockResolvedValue({
+              sectionId: SECTION_101,
+              authorId: TEACHER_A,
+            }),
+          } as never,
+        },
+      },
+    );
+    await expect(
+      threadGuard.canActivate(
+        makeCtx({ threadId: THREAD_1 }, { sub: TEACHER_A, role: GlobalRole.TEACHER }).ctx,
+      ),
+    ).resolves.toBe(true);
+
+    const { guard: annGuard } = setupGuard(
+      { idSource: 'annotationId', sectionRoles: [SectionRole.TEACHER] },
+      {
+        redisGet: jest.fn().mockImplementation(async (k: string) =>
+          k.startsWith('ctx:enroll:') ? SectionRole.TEACHER : null,
+        ),
+        prisma: {
+          inlineAnnotation: {
+            findUnique: jest.fn().mockResolvedValue({
+              attempt: {
+                submission: {
+                  studentId: STUDENT_A,
+                  assignment: { sectionId: SECTION_101 },
+                },
+              },
+            }),
+          } as never,
+        },
+      },
+    );
+    await expect(
+      annGuard.canActivate(
+        makeCtx({ annotationId: ANN_1 }, { sub: TEACHER_A, role: GlobalRole.TEACHER }).ctx,
+      ),
+    ).resolves.toBe(true);
+
+    const { guard: prGuard } = setupGuard(
+      { idSource: 'peerReviewId', sectionRoles: [SectionRole.STUDENT] },
+      {
+        redisGet: jest.fn().mockImplementation(async (k: string) =>
+          k.startsWith('ctx:enroll:') ? SectionRole.STUDENT : null,
+        ),
+        prisma: {
+          peerReviewAssignment: {
+            findUnique: jest.fn().mockResolvedValue({
+              reviewerStudentId: STUDENT_A,
+              assignment: { sectionId: SECTION_101 },
+            }),
+          } as never,
+        },
+      },
+    );
+    await expect(
+      prGuard.canActivate(
+        makeCtx({ peerReviewId: PR_1 }, { sub: STUDENT_A, role: GlobalRole.STUDENT }).ctx,
+      ),
+    ).resolves.toBe(true);
+
+    // Body/query extraction & cache hit on non-owner lookup
+    const { guard: cacheMapGuard } = setupGuard(
+      { idSource: 'lessonId', sectionRoles: [SectionRole.TEACHER] },
+      {
+        redisGet: jest.fn().mockImplementation(async (k: string) => {
+          if (k === `ctx:map:lessonId:${LESSON_1}`) return SECTION_101;
+          if (k === `ctx:enroll:${SECTION_101}:${TEACHER_A}`) return SectionRole.TEACHER;
+          return null;
+        }),
+      },
+    );
+    const bodyCtx = {
+      getHandler: () => ({}),
+      getClass: () => ({}),
+      switchToHttp: () => ({
+        getRequest: () => ({
+          params: {},
+          body: { lessonId: LESSON_1 },
+          query: {},
+          headers: {},
+          user: { sub: TEACHER_A, role: GlobalRole.TEACHER },
+        }),
+      }),
+    } as unknown as ExecutionContext;
+    await expect(cacheMapGuard.canActivate(bodyCtx)).resolves.toBe(true);
+
+    // Inactive enrollment -> cache NONE & deny 403
+    const { guard: inactiveGuard, redisSet } = setupGuard(
+      { idSource: 'sectionId' },
+      {
+        prisma: {
+          courseEnrollment: {
+            findUnique: jest.fn().mockResolvedValue({
+              sectionRole: SectionRole.STUDENT,
+              enrollmentStatus: EnrollmentStatus.DROPPED,
+            }),
+          } as never,
+        },
+      },
+    );
+    await expect(
+      inactiveGuard.canActivate(
+        makeCtx({ sectionId: SECTION_101 }, { sub: STUDENT_A, role: GlobalRole.STUDENT }).ctx,
+      ),
+    ).rejects.toThrow(ForbiddenException);
+    expect(redisSet).toHaveBeenCalledWith(
+      `ctx:enroll:${SECTION_101}:${STUDENT_A}`,
+      'NONE',
+      300,
+    );
   });
 });
