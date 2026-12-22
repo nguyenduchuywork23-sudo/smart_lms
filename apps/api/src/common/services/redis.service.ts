@@ -61,6 +61,15 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
     return this.client.get(key);
   }
 
+  /**
+   * Atomic single-use read-and-delete (Redis 6.2+/7 native GETDEL) for OAuth2 state
+   * consumption under concurrent callbacks.
+   */
+  async getdel(key: string): Promise<string | null> {
+    await this.ensureConnected();
+    return this.client.getdel(key);
+  }
+
   async mget(...keys: string[]): Promise<Array<string | null>> {
     if (keys.length === 0) {
       return [];

@@ -113,7 +113,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Initiate OAuth2 SSO redirect (google, gitea, oidc) */
+        /** Initiate OAuth2 SSO redirect (google, gitea, oidc) with browser-bound state cookie */
         get: operations["AuthController_startOAuth"];
         put?: never;
         post?: never;
@@ -130,7 +130,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Handle OAuth2 SSO callback, link verified email account, and enforce 2FA gate */
+        /** Handle OAuth2 SSO callback, validate single-use browser-bound state, link verified account, and enforce 2FA gate */
         get: operations["AuthController_handleOAuthCallback"];
         put?: never;
         post?: never;
@@ -353,8 +353,25 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Trigger logical configuration & catalog metadata backup snapshot to MinIO */
+        /** Enqueue async logical configuration & catalog metadata backup snapshot onto academic-workflows Worker */
         post: operations["SysAdminController_triggerBackup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sysadmin/backups/{jobId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect async metadata backup snapshot BullMQ job status and artifact details */
+        get: operations["SysAdminController_getBackupStatus"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1695,14 +1712,42 @@ export interface components {
             triggered: boolean;
             /** Format: uuid */
             backupId: string;
+            /** @example backup-snapshot-11111111-1111-4111-8111-111111111111 */
+            jobId: string;
+            /** @example academic-workflows */
+            queueName: string;
+            /**
+             * @example QUEUED
+             * @enum {string}
+             */
+            status: "QUEUED" | "ACTIVE" | "COMPLETED" | "FAILED";
             /** @example lms-curriculum */
             bucket: string;
             /** @example system-backups/metadata-snapshot-2026-12-02.json */
             objectKey: string;
-            /** @example 4096 */
+            /** @example 0 */
             sizeBytes: number;
             /** @example 2026-12-02T09:00:00.000Z */
             createdAt: string;
+        };
+        BackupJobStatusResponseDto: {
+            /** @example backup-snapshot-11111111-1111-4111-8111-111111111111 */
+            jobId: string;
+            /** @example academic-workflows */
+            queueName: string;
+            /**
+             * @example COMPLETED
+             * @enum {string}
+             */
+            status: "QUEUED" | "ACTIVE" | "COMPLETED" | "FAILED";
+            /** @example 1 */
+            attemptsMade: number;
+            /** @example lms-curriculum/system-backups/metadata-snapshot.json */
+            artifactKey?: Record<string, never> | null;
+            /** @example 4096 */
+            sizeBytes?: Record<string, never> | null;
+            failedReason?: Record<string, never> | null;
+            finishedAt?: Record<string, never> | null;
         };
         AuditLogItemDto: {
             /** Format: uuid */
@@ -3561,6 +3606,7 @@ export interface operations {
     AuthController_startOAuth: {
         parameters: {
             query?: {
+                intent?: "login" | "link";
                 mode?: "redirect" | "json";
             };
             header?: never;
@@ -3946,6 +3992,43 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BackupTriggerResponseDto"];
+                };
+            };
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponseDto"];
+                };
+            };
+        };
+    };
+    SysAdminController_getBackupStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                jobId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BackupJobStatusResponseDto"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorResponseDto"];
                 };
             };
         };

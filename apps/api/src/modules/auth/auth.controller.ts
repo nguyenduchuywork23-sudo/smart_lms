@@ -30,7 +30,13 @@ import {
   CurrentUser,
   Public,
 } from '../../common';
-import { clearDualAuthCookies, setDualAuthCookies } from './auth-cookie.util';
+import {
+  clearDualAuthCookies,
+  clearOAuthStateCookie,
+  OAUTH_STATE_COOKIE_NAME,
+  setDualAuthCookies,
+  setOAuthStateCookie,
+} from './auth-cookie.util';
 import { AuthService } from './auth.service';
 import {
   AuthTokenResponseDto,
@@ -177,33 +183,42 @@ export class AuthController {
   @Public()
   @Get('oauth/:provider')
   @ApiOperation({
-    summary: 'Initiate OAuth2 SSO redirect (google, gitea, oidc)',
+    summary: 'Initiate OAuth2 SSO redirect (google, gitea, oidc) with browser-bound state cookie',
   })
   @ApiParam({ name: 'provider', enum: ['google', 'gitea', 'oidc'] })
   @ApiQuery({ name: 'mode', required: false, enum: ['redirect', 'json'] })
+  @ApiQuery({ name: 'intent', required: false, enum: ['login', 'link'] })
   @ApiResponse({ status: 200, type: OAuthRedirectResponseDto })
   @ApiResponse({ status: 302, description: 'Redirect to external OAuth2 provider' })
   async startOAuth(
     @Param('provider') provider: string,
     @Query('mode') mode: string | undefined,
+    @Query('intent') intent: string | undefined,
     @Req() req: AuthenticatedRequest,
     @Res() res: Response,
   ): Promise<void> {
-    const redirectInfo = await this.oauthLinkingService.buildAuthorizationRedirect(
+    const redirectBundle = await this.oauthLinkingService.buildAuthorizationRedirect(
       provider,
       req.user,
+      intent,
     );
+    setOAuthStateCookie(res, redirectBundle.browserNonce);
+
     if (mode === 'json' || req.headers.accept?.includes('application/json')) {
-      res.status(HttpStatus.OK).json(redirectInfo);
+      res.status(HttpStatus.OK).json({
+        provider: redirectBundle.provider,
+        authorizationUrl: redirectBundle.authorizationUrl,
+        state: redirectBundle.state,
+      });
       return;
     }
-    res.redirect(HttpStatus.FOUND, redirectInfo.authorizationUrl);
+    res.redirect(HttpStatus.FOUND, redirectBundle.authorizationUrl);
   }
 
   @Public()
   @Get('oauth/:provider/callback')
   @ApiOperation({
-    summary: 'Handle OAuth2 SSO callback, link verified email account, and enforce 2FA gate',
+    summary: 'Handle OAuth2 SSO callback, validate single-use browser-bound state, link verified account, and enforce 2FA gate',
   })
   @ApiParam({ name: 'provider', enum: ['google', 'gitea', 'oidc'] })
   @ApiQuery({ name: 'code', required: false, type: String })
@@ -219,6 +234,12 @@ export class AuthController {
     @Req() req: RequestWithOptionalOAuthMock,
     @Res() res: Response,
   ): Promise<void> {
+    const browserNonce =
+      typeof req.cookies?.[OAUTH_STATE_COOKIE_NAME] === 'string'
+        ? req.cookies[OAUTH_STATE_COOKIE_NAME]
+        : undefined;
+    clearOAuthStateCookie(res);
+
     const bundle = await this.oauthLinkingService.handleCallback(
       provider,
       code ?? '',
@@ -226,6 +247,7 @@ export class AuthController {
       extractClientMeta(req),
       req.user,
       req.oauthProfile,
+      browserNonce,
     );
 
     setDualAuthCookies(res, bundle.accessToken, bundle.refreshTokenCookie);

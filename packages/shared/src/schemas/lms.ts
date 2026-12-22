@@ -211,8 +211,10 @@ export const DeadlineNudgeWorkflowSchema = z.object({
 
 export const SystemBackupSnapshotWorkflowSchema = z.object({
   workflowType: z.literal(AcademicWorkflowType.SYSTEM_BACKUP_SNAPSHOT),
+  backupId: z.string().uuid().optional(),
   requestedByUserId: z.string().uuid().optional(),
   targetBucket: z.string().min(1).max(128).optional(),
+  targetObjectKey: z.string().min(1).max(512).optional(),
   triggeredAtIso: z.string().datetime(),
 });
 

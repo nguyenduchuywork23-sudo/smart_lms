@@ -46,6 +46,28 @@ export function setDualAuthCookies(
   });
 }
 
+export const OAUTH_STATE_COOKIE_NAME = 'slms_oauth_state';
+export const OAUTH_STATE_TTL_SECONDS = 300;
+
+export function setOAuthStateCookie(res: Response, browserNonce: string): void {
+  res.cookie(OAUTH_STATE_COOKIE_NAME, browserNonce, {
+    httpOnly: true,
+    secure: shouldUseSecureCookies(),
+    sameSite: 'lax',
+    path: '/api/v1/auth/oauth',
+    maxAge: OAUTH_STATE_TTL_SECONDS * 1000,
+  });
+}
+
+export function clearOAuthStateCookie(res: Response): void {
+  res.clearCookie(OAUTH_STATE_COOKIE_NAME, {
+    httpOnly: true,
+    secure: shouldUseSecureCookies(),
+    sameSite: 'lax',
+    path: '/api/v1/auth/oauth',
+  });
+}
+
 export function clearDualAuthCookies(res: Response): void {
   const secure = shouldUseSecureCookies();
 

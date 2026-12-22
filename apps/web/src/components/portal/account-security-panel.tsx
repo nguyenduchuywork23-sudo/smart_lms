@@ -218,7 +218,7 @@ export function AccountSecurityPanel({
                         asChild
                         data-testid={`oauth-link-${slug}-btn`}
                       >
-                        <a href={`${apiBase}/auth/oauth/${slug}`}>Link</a>
+                        <a href={`${apiBase}/auth/oauth/${slug}?intent=link`}>Link</a>
                       </Button>
                     )}
                   </div>

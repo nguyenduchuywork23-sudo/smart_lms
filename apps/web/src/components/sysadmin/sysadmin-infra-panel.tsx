@@ -43,6 +43,23 @@ export function SysAdminInfraPanel({
   const [lastBackup, setLastBackup] = React.useState<ApiSchemas['BackupTriggerResponseDto'] | null>(
     null,
   );
+  const [backupJobStatus, setBackupJobStatus] =
+    React.useState<ApiSchemas['BackupJobStatusResponseDto'] | null>(null);
+  const [pollingBackup, setPollingBackup] = React.useState<boolean>(false);
+
+  const pollBackupStatus = React.useCallback(async (jobId: string): Promise<void> => {
+    setPollingBackup(true);
+    try {
+      const status = await apiClientRequest<ApiSchemas['BackupJobStatusResponseDto']>(
+        `/sysadmin/backups/${encodeURIComponent(jobId)}`,
+      );
+      setBackupJobStatus(status);
+    } catch {
+      // Keep last known trigger status if transient poll fails
+    } finally {
+      setPollingBackup(false);
+    }
+  }, []);
 
   const handleRefresh = async (): Promise<void> => {
     setRefreshing(true);
@@ -71,11 +88,13 @@ export function SysAdminInfraPanel({
         { method: 'POST', body: {} },
       );
       setLastBackup(res);
+      setBackupJobStatus(null);
       pushToast({
-        title: 'Metadata Snapshot Backup Saved',
-        description: `Uploaded ${res.objectKey} (${formatBytes(res.sizeBytes)}) to ${res.bucket}`,
+        title: `Metadata Snapshot Backup ${res.status}`,
+        description: `Job ${res.jobId} queued on ${res.queueName} -> ${res.bucket}/${res.objectKey}`,
         variant: 'success',
       });
+      await pollBackupStatus(res.jobId);
       await handleRefresh();
     } catch (err: unknown) {
       pushToast({
@@ -139,14 +158,32 @@ export function SysAdminInfraPanel({
       {lastBackup && (
         <div
           data-testid="backup-result-banner"
-          className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900"
         >
-          <CheckCircle2 className="mr-1.5 inline h-4 w-4 text-emerald-600" />
-          Snapshot Backup <code>{lastBackup.backupId}</code> persisted to MinIO{' '}
-          <code>
-            {lastBackup.bucket}/{lastBackup.objectKey}
-          </code>{' '}
-          ({formatBytes(lastBackup.sizeBytes)}).
+          <div>
+            <CheckCircle2 className="mr-1.5 inline h-4 w-4 text-emerald-600" />
+            Snapshot Backup <code>{lastBackup.backupId}</code> (
+            <strong>{backupJobStatus?.status ?? lastBackup.status}</strong> • Job{' '}
+            <code>{lastBackup.jobId}</code> on <code>{lastBackup.queueName}</code>) → MinIO{' '}
+            <code>
+              {backupJobStatus?.artifactKey ?? `${lastBackup.bucket}/${lastBackup.objectKey}`}
+            </code>
+            {(() => {
+              const bytes = Number(backupJobStatus?.sizeBytes ?? lastBackup.sizeBytes ?? 0);
+              return Number.isFinite(bytes) && bytes > 0 ? ` (${formatBytes(bytes)})` : '';
+            })()}
+            {backupJobStatus?.failedReason ? ` — Error: ${backupJobStatus.failedReason}` : ''}.
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={pollingBackup}
+            data-testid="refresh-backup-status-btn"
+            onClick={() => void pollBackupStatus(lastBackup.jobId)}
+          >
+            {pollingBackup ? 'Checking...' : 'Check Job Status'}
+          </Button>
         </div>
       )}
 
