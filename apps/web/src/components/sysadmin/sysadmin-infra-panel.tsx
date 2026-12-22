@@ -72,8 +72,8 @@ export function SysAdminInfraPanel({
       );
       setLastBackup(res);
       pushToast({
-        title: 'Metadata Snapshot Backup Saved',
-        description: `Uploaded ${res.objectKey} (${formatBytes(res.sizeBytes)}) to ${res.bucket}`,
+        title: `Metadata Snapshot Backup ${res.status}`,
+        description: `Job ${res.jobId} queued on ${res.queueName} -> ${res.bucket}/${res.objectKey}`,
         variant: 'success',
       });
       await handleRefresh();
@@ -142,11 +142,12 @@ export function SysAdminInfraPanel({
           className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900"
         >
           <CheckCircle2 className="mr-1.5 inline h-4 w-4 text-emerald-600" />
-          Snapshot Backup <code>{lastBackup.backupId}</code> persisted to MinIO{' '}
+          Snapshot Backup <code>{lastBackup.backupId}</code> ({lastBackup.status} • Job{' '}
+          <code>{lastBackup.jobId}</code> on <code>{lastBackup.queueName}</code>) → MinIO{' '}
           <code>
             {lastBackup.bucket}/{lastBackup.objectKey}
-          </code>{' '}
-          ({formatBytes(lastBackup.sizeBytes)}).
+          </code>
+          {lastBackup.sizeBytes > 0 ? ` (${formatBytes(lastBackup.sizeBytes)})` : ''}.
         </div>
       )}
 

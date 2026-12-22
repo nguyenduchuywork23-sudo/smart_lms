@@ -1,4 +1,12 @@
-import { evaluateAtRiskStudentsForSection } from './academic-workflows.processor';
+import { Job } from 'bullmq';
+import { AcademicWorkflowType } from '@smart-lms/shared';
+import { StorageService } from '../../modules/storage/storage.service';
+import { PrismaService } from '../../prisma';
+import { QueuesProducerService } from '../queues-producer.service';
+import {
+  AcademicWorkflowsProcessor,
+  evaluateAtRiskStudentsForSection,
+} from './academic-workflows.processor';
 
 describe('evaluateAtRiskStudentsForSection (US-030 Early Warning Detector)', () => {
   const now = new Date('2026-11-15T12:00:00.000Z');
@@ -70,5 +78,156 @@ describe('evaluateAtRiskStudentsForSection (US-030 Early Warning Detector)', () 
     expect(findings[0]?.reasons).toContain('DEADLINE_UNDER_24H:asgn-due-soon');
     expect(findings[0]?.dedupeKey).toBe(`atrisk-${sectionId}-stu-inactive-2026-11-15`);
     expect(findings[1]?.reasons).toEqual(['DEADLINE_UNDER_24H:asgn-due-soon']);
+  });
+
+  it('connects AT_RISK_SCAN -> deduplicated DEADLINE_NUDGE enqueue and records idempotent AuditLog reminder trails without SMTP', async () => {
+    const dueSoon = new Date(Date.now() + 6 * 3_600_000);
+    const asgnId = '22222222-2222-4222-8222-222222222222';
+    const stuDue = '33333333-3333-4333-8333-333333333333';
+    const stuExtended = '44444444-4444-4444-8444-444444444444';
+
+    const recordedAuditTargetIds = new Set<string>();
+    const enqueuedJobIds = new Set<string>();
+    const enqueueMock = jest.fn(async (_payload: unknown, opts?: { jobId?: string }) => {
+      if (opts?.jobId) enqueuedJobIds.add(opts.jobId);
+      return { id: opts?.jobId ?? 'job-1' };
+    });
+
+    const mockProducer = {
+      getQueue: jest.fn().mockReturnValue({
+        getJob: jest.fn(async (id: string) => (enqueuedJobIds.has(id) ? { id } : null)),
+      }),
+      enqueueAcademicWorkflow: enqueueMock,
+    } as unknown as QueuesProducerService;
+
+    const mockPrisma = {
+      courseSection: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            id: sectionId,
+            atRiskThresholdDays: 7,
+            enrollments: [
+              { userId: stuDue, enrolledAt: new Date(Date.now() - 2 * 86_400_000) },
+              { userId: stuExtended, enrolledAt: new Date(Date.now() - 2 * 86_400_000) },
+            ],
+            assignments: [
+              {
+                id: asgnId,
+                title: 'Lab 4',
+                dueDate: dueSoon,
+                hardCutOffDate: new Date(Date.now() + 48 * 3_600_000),
+                peerReviewEnabled: false,
+                peerReviewsPerStudent: 2,
+              },
+            ],
+          },
+        ]),
+      },
+      learningTelemetry: {
+        findMany: jest.fn().mockResolvedValue([
+          { studentId: stuDue, lastHeartbeatAt: new Date() },
+          { studentId: stuExtended, lastHeartbeatAt: new Date() },
+        ]),
+      },
+      assignment: {
+        findUnique: jest.fn().mockResolvedValue({
+          id: asgnId,
+          title: 'Lab 4',
+          dueDate: dueSoon,
+        }),
+      },
+      courseEnrollment: {
+        findMany: jest.fn().mockResolvedValue([
+          { userId: stuDue },
+          { userId: stuExtended },
+        ]),
+      },
+      submission: {
+        findMany: jest.fn().mockResolvedValue([
+          {
+            assignmentId: asgnId,
+            studentId: stuExtended,
+            latestAttemptNumber: 0,
+            effectiveDueDate: new Date(Date.now() + 72 * 3_600_000),
+          },
+        ]),
+      },
+      auditLog: {
+        findFirst: jest.fn(async ({ where }: { where: { targetId: string } }) =>
+          recordedAuditTargetIds.has(where.targetId) ? { id: 'existing' } : null,
+        ),
+        create: jest.fn(async ({ data }: { data: { targetId: string } }) => {
+          recordedAuditTargetIds.add(data.targetId);
+          return { id: 'created' };
+        }),
+      },
+    } as unknown as PrismaService;
+
+    const processor = new AcademicWorkflowsProcessor(
+      mockPrisma,
+      {} as StorageService,
+      mockProducer,
+    );
+
+    // 1. First AT_RISK_SCAN flags stuDue, records AT_RISK_LEARNER_FLAGGED, and enqueues 1 DEADLINE_NUDGE
+    const scan1 = await processor.process({
+      name: 'workflow:at_risk_scan',
+      attemptsMade: 0,
+      data: {
+        workflowType: AcademicWorkflowType.AT_RISK_SCAN,
+        sectionId,
+        triggeredAtIso: new Date().toISOString(),
+      },
+    } as unknown as Job<never>);
+
+    expect(scan1).toMatchObject({
+      workflowType: AcademicWorkflowType.AT_RISK_SCAN,
+      processedCount: 1,
+    });
+    expect(enqueueMock).toHaveBeenCalledTimes(1);
+
+    // 2. Re-running AT_RISK_SCAN same day MUST NOT enqueue duplicate DEADLINE_NUDGE or duplicate AuditLog
+    await processor.process({
+      name: 'workflow:at_risk_scan',
+      attemptsMade: 0,
+      data: {
+        workflowType: AcademicWorkflowType.AT_RISK_SCAN,
+        sectionId,
+        triggeredAtIso: new Date().toISOString(),
+      },
+    } as unknown as Job<never>);
+    expect(enqueueMock).toHaveBeenCalledTimes(1);
+
+    // 3. Running DEADLINE_NUDGE records 1 reminder for stuDue (excludes stuExtended)
+    const nudge1 = await processor.process({
+      name: 'workflow:deadline_nudge',
+      attemptsMade: 0,
+      data: {
+        workflowType: AcademicWorkflowType.DEADLINE_NUDGE,
+        sectionId,
+        assignmentId: asgnId,
+        hoursRemaining: 24,
+      },
+    } as unknown as Job<never>);
+    expect(nudge1).toMatchObject({
+      workflowType: AcademicWorkflowType.DEADLINE_NUDGE,
+      processedCount: 1,
+    });
+
+    // 4. Re-running DEADLINE_NUDGE same day is idempotent -> 0 new duplicates
+    const nudge2 = await processor.process({
+      name: 'workflow:deadline_nudge',
+      attemptsMade: 0,
+      data: {
+        workflowType: AcademicWorkflowType.DEADLINE_NUDGE,
+        sectionId,
+        assignmentId: asgnId,
+        hoursRemaining: 24,
+      },
+    } as unknown as Job<never>);
+    expect(nudge2).toMatchObject({
+      workflowType: AcademicWorkflowType.DEADLINE_NUDGE,
+      processedCount: 0,
+    });
   });
 });

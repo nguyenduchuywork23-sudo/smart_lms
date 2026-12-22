@@ -148,12 +148,29 @@ describe('EPIC 2 — JWT Refresh Reuse Detection, OAuth2 2FA Gate, Mandatory TOT
         .get('/api/v1/auth/oauth/google?mode=json')
         .expect(200);
       expect(startRes.body.authorizationUrl).toContain('accounts.google.com');
+      const oauthCookies = startRes.headers['set-cookie'] ?? [];
+
+      // Fail-closed regression: missing state cookie MUST return 401
+      await request(ctx.app.getHttpServer())
+        .get(
+          `/api/v1/auth/oauth/google/callback?code=mock-auth-code&state=${startRes.body.state}&format=json`,
+        )
+        .expect(401);
 
       const cbRes = await request(ctx.app.getHttpServer())
         .get(
           `/api/v1/auth/oauth/google/callback?code=mock-auth-code&state=${startRes.body.state}&format=json`,
         )
+        .set('Cookie', oauthCookies)
         .expect(200);
+
+      // Replay regression: reusing the same single-use state MUST fail with 401
+      await request(ctx.app.getHttpServer())
+        .get(
+          `/api/v1/auth/oauth/google/callback?code=mock-auth-code&state=${startRes.body.state}&format=json`,
+        )
+        .set('Cookie', oauthCookies)
+        .expect(401);
 
       const cbBody = cbRes.body as ApiSchemas['AuthTokenResponseDto'];
       expect([
@@ -191,8 +208,16 @@ describe('EPIC 2 — JWT Refresh Reuse Detection, OAuth2 2FA Gate, Mandatory TOT
         accessToken: 'sso-token',
       };
 
+      const ssoStartRes = await request(ctx.app.getHttpServer())
+        .get('/api/v1/auth/oauth/google?mode=json')
+        .expect(200);
+      const ssoCookies = ssoStartRes.headers['set-cookie'] ?? [];
+
       const cbRes = await request(ctx.app.getHttpServer())
-        .get('/api/v1/auth/oauth/google/callback?code=sso-code&format=json')
+        .get(
+          `/api/v1/auth/oauth/google/callback?code=sso-code&state=${ssoStartRes.body.state}&format=json`,
+        )
+        .set('Cookie', ssoCookies)
         .expect(200);
 
       const unlinkRes = await request(ctx.app.getHttpServer())

@@ -10,6 +10,10 @@ import {
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import { RedisService } from '../../common/services/redis.service';
+import {
+  decryptSettingSecretPayload,
+  encryptSettingSecretPayload,
+} from '../../common';
 import { PrismaService } from '../../prisma';
 
 export interface GiteaHealthStatus {
@@ -405,25 +409,19 @@ export class GiteaApiService {
         where: { key: 'gitea.adminToken' },
         select: { valueJson: true },
       });
-      if (
-        setting &&
-        typeof setting.valueJson === 'string' &&
-        !isPlaceholderGiteaToken(setting.valueJson)
-      ) {
-        return setting.valueJson.trim();
-      }
-      if (
-        setting &&
-        setting.valueJson !== null &&
-        typeof setting.valueJson === 'object' &&
-        !Array.isArray(setting.valueJson)
-      ) {
-        const record = setting.valueJson as Record<string, unknown>;
-        if (
-          typeof record.token === 'string' &&
-          !isPlaceholderGiteaToken(record.token)
-        ) {
-          return record.token.trim();
+      if (setting && setting.valueJson !== null) {
+        const decoded = decryptSettingSecretPayload(setting.valueJson);
+        if (typeof decoded === 'string' && !isPlaceholderGiteaToken(decoded)) {
+          return decoded.trim();
+        }
+        if (decoded !== null && typeof decoded === 'object' && !Array.isArray(decoded)) {
+          const record = decoded as Record<string, unknown>;
+          if (
+            typeof record.token === 'string' &&
+            !isPlaceholderGiteaToken(record.token)
+          ) {
+            return record.token.trim();
+          }
         }
       }
     } catch {
@@ -469,9 +467,13 @@ export class GiteaApiService {
         if (minted.length > 0 && !isPlaceholderGiteaToken(minted)) {
           this.cachedMintedAdminToken = minted;
           try {
+            const encryptedPayload = encryptSettingSecretPayload({ token: minted });
             await this.prisma.systemSetting?.updateMany?.({
               where: { key: 'gitea.adminToken' },
-              data: { valueJson: { token: minted } },
+              data: {
+                isSecret: true,
+                valueJson: encryptedPayload as unknown as Record<string, never>,
+              },
             });
           } catch {
             // Ignore best-effort SystemSetting cache write failure

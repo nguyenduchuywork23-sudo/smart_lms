@@ -258,17 +258,52 @@ export class BackupTriggerResponseDto {
   @ApiProperty({ format: 'uuid' })
   backupId: string;
 
+  @ApiProperty({ example: 'backup-snapshot-11111111-1111-4111-8111-111111111111' })
+  jobId: string;
+
+  @ApiProperty({ example: 'academic-workflows' })
+  queueName: string;
+
+  @ApiProperty({ enum: ['QUEUED', 'ACTIVE', 'COMPLETED', 'FAILED'], example: 'QUEUED' })
+  status: 'QUEUED' | 'ACTIVE' | 'COMPLETED' | 'FAILED';
+
   @ApiProperty({ example: 'lms-curriculum' })
   bucket: string;
 
   @ApiProperty({ example: 'system-backups/metadata-snapshot-2026-12-02.json' })
   objectKey: string;
 
-  @ApiProperty({ example: 4096 })
+  @ApiProperty({ example: 0 })
   sizeBytes: number;
 
   @ApiProperty({ example: '2026-12-02T09:00:00.000Z' })
   createdAt: string;
+}
+
+export class BackupJobStatusResponseDto {
+  @ApiProperty({ example: 'backup-snapshot-11111111-1111-4111-8111-111111111111' })
+  jobId: string;
+
+  @ApiProperty({ example: 'academic-workflows' })
+  queueName: string;
+
+  @ApiProperty({ enum: ['QUEUED', 'ACTIVE', 'COMPLETED', 'FAILED'], example: 'COMPLETED' })
+  status: 'QUEUED' | 'ACTIVE' | 'COMPLETED' | 'FAILED';
+
+  @ApiProperty({ example: 1 })
+  attemptsMade: number;
+
+  @ApiPropertyOptional({ nullable: true, example: 'lms-curriculum/system-backups/metadata-snapshot.json' })
+  artifactKey: string | null;
+
+  @ApiPropertyOptional({ nullable: true, example: 4096 })
+  sizeBytes: number | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  failedReason: string | null;
+
+  @ApiPropertyOptional({ nullable: true })
+  finishedAt: string | null;
 }
 
 export class AuditLogQueryDto {

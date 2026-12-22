@@ -11,15 +11,23 @@ import {
   UserStatus as PrismaUserStatus,
 } from '@prisma/client';
 import axios from 'axios';
-import { GlobalRole, OAuthProvider, OAuthProviderSlug } from '@smart-lms/shared';
+import {
+  AuthTokenScope,
+  GlobalRole,
+  OAuthProvider,
+  OAuthProviderSlug,
+} from '@smart-lms/shared';
 import {
   AuditService,
   AuthenticatedUser,
+  constantTimeEqualHex,
   encryptAes256Gcm,
   RedisService,
+  sha256Hex,
 } from '../../common';
 import { PrismaService } from '../../prisma';
 import { OAuthRedirectResponseDto, UnlinkOAuthResponseDto } from './dto/auth.dto';
+import { OAUTH_STATE_TTL_SECONDS } from './auth-cookie.util';
 import {
   IssuedSessionBundle,
   RequestClientMeta,
@@ -35,10 +43,19 @@ export interface VerifiedOAuthProfile {
   refreshToken?: string;
 }
 
+export type OAuthFlowIntent = 'login' | 'link';
+
 interface StoredOAuthState {
   provider: OAuthProvider;
+  intent: OAuthFlowIntent;
+  browserNonceHash: string;
   linkUserId?: string;
   createdAt: number;
+}
+
+export interface OAuthAuthorizationRedirectBundle extends OAuthRedirectResponseDto {
+  browserNonce: string;
+  intent: OAuthFlowIntent;
 }
 
 @Injectable()
@@ -208,19 +225,58 @@ export class OAuthLinkingService {
     });
   }
 
+  parseIntent(rawIntent?: string): OAuthFlowIntent {
+    if (!rawIntent || rawIntent.trim().length === 0) {
+      return 'login';
+    }
+    const normalized = rawIntent.trim().toLowerCase();
+    if (normalized === 'login' || normalized === 'link') {
+      return normalized;
+    }
+    throw new BadRequestException({
+      errorCode: 'INVALID_OAUTH_INTENT',
+      message: `Unsupported OAuth2 intent '${rawIntent}'. Allowed: login, link`,
+    });
+  }
+
   async buildAuthorizationRedirect(
     rawProvider: string,
     currentUser?: AuthenticatedUser,
-  ): Promise<OAuthRedirectResponseDto> {
+    rawIntent?: string,
+  ): Promise<OAuthAuthorizationRedirectBundle> {
     const { slug, enumValue } = this.parseProviderSlug(rawProvider);
+    const intent = this.parseIntent(rawIntent);
+
+    if (intent === 'link') {
+      if (!currentUser?.sub) {
+        throw new UnauthorizedException({
+          errorCode: 'AUTH_REQUIRED_FOR_OAUTH_LINK',
+          message: 'Active authenticated session is required to link an external OAuth2 account',
+        });
+      }
+      if (currentUser.scope !== AuthTokenScope.FULL) {
+        throw new ForbiddenException({
+          errorCode: 'TOTP_2FA_VERIFICATION_REQUIRED',
+          message: 'Complete TOTP 2FA verification before linking an external OAuth2 provider',
+        });
+      }
+    }
+
     const state = crypto.randomBytes(24).toString('hex');
+    const browserNonce = crypto.randomBytes(24).toString('hex');
 
     const statePayload: StoredOAuthState = {
       provider: enumValue,
-      ...(currentUser?.sub ? { linkUserId: currentUser.sub } : {}),
+      intent,
+      browserNonceHash: sha256Hex(browserNonce),
+      ...(intent === 'link' && currentUser?.sub ? { linkUserId: currentUser.sub } : {}),
       createdAt: Date.now(),
     };
-    await this.redisService.set(`oauth:state:${state}`, JSON.stringify(statePayload), 300);
+    await this.redisService.set(
+      `oauth:state:${state}`,
+      JSON.stringify(statePayload),
+      OAUTH_STATE_TTL_SECONDS,
+    );
 
     let authorizationUrl: string;
     if (slug === 'google') {
@@ -267,6 +323,8 @@ export class OAuthLinkingService {
       provider: slug,
       authorizationUrl,
       state,
+      browserNonce,
+      intent,
     };
   }
 
@@ -277,38 +335,102 @@ export class OAuthLinkingService {
     meta: RequestClientMeta,
     currentUser?: AuthenticatedUser,
     preResolvedProfile?: VerifiedOAuthProfile,
+    browserNonce?: string,
   ): Promise<IssuedSessionBundle> {
     const { enumValue } = this.parseProviderSlug(rawProvider);
 
-    let linkUserId = currentUser?.sub;
-    if (state) {
-      const storedState = await this.redisService.get(`oauth:state:${state}`);
-      if (storedState) {
-        await this.redisService.del(`oauth:state:${state}`);
-        try {
-          const parsed = JSON.parse(storedState) as StoredOAuthState;
-          if (parsed.provider !== enumValue) {
-            throw new UnauthorizedException({
-              errorCode: 'OAUTH_STATE_MISMATCH',
-              message: 'OAuth2 state parameter does not match provider',
-            });
-          }
-          if (parsed.linkUserId) {
-            linkUserId = parsed.linkUserId;
-          }
-        } catch (err: unknown) {
-          if (err instanceof UnauthorizedException) {
-            throw err;
-          }
-        }
+    const trimmedState = state?.trim();
+    if (!trimmedState) {
+      throw new UnauthorizedException({
+        errorCode: 'OAUTH_STATE_MISSING',
+        message: 'OAuth2 state parameter is required',
+      });
+    }
+
+    const trimmedNonce = browserNonce?.trim();
+    if (!trimmedNonce) {
+      throw new UnauthorizedException({
+        errorCode: 'OAUTH_STATE_COOKIE_MISSING',
+        message: 'OAuth2 browser session state cookie is missing or expired',
+      });
+    }
+
+    const stateKey = `oauth:state:${trimmedState}`;
+    const storedState = await this.redisService.get(stateKey);
+    if (!storedState) {
+      throw new UnauthorizedException({
+        errorCode: 'OAUTH_STATE_INVALID_OR_EXPIRED',
+        message: 'OAuth2 state token is invalid, expired, or already consumed',
+      });
+    }
+
+    // Consume state strictly once before any provider exchange (fail-closed anti-replay)
+    await this.redisService.del(stateKey);
+
+    let parsed: StoredOAuthState;
+    try {
+      parsed = JSON.parse(storedState) as StoredOAuthState;
+    } catch {
+      throw new UnauthorizedException({
+        errorCode: 'OAUTH_STATE_INVALID_OR_EXPIRED',
+        message: 'OAuth2 state payload is malformed',
+      });
+    }
+
+    if (
+      typeof parsed.createdAt !== 'number' ||
+      Date.now() - parsed.createdAt > OAUTH_STATE_TTL_SECONDS * 1000
+    ) {
+      throw new UnauthorizedException({
+        errorCode: 'OAUTH_STATE_INVALID_OR_EXPIRED',
+        message: 'OAuth2 state token has expired',
+      });
+    }
+
+    if (parsed.provider !== enumValue) {
+      throw new UnauthorizedException({
+        errorCode: 'OAUTH_STATE_MISMATCH',
+        message: 'OAuth2 state parameter does not match provider',
+      });
+    }
+
+    if (
+      typeof parsed.browserNonceHash !== 'string' ||
+      !constantTimeEqualHex(sha256Hex(trimmedNonce), parsed.browserNonceHash)
+    ) {
+      throw new UnauthorizedException({
+        errorCode: 'OAUTH_STATE_SESSION_MISMATCH',
+        message: 'OAuth2 state does not match the initiating browser session',
+      });
+    }
+
+    let explicitLinkUserId: string | undefined;
+    if (parsed.intent === 'link') {
+      if (
+        !parsed.linkUserId ||
+        !currentUser?.sub ||
+        currentUser.sub !== parsed.linkUserId ||
+        currentUser.scope !== AuthTokenScope.FULL
+      ) {
+        throw new ForbiddenException({
+          errorCode: 'OAUTH_LINK_SESSION_MISMATCH',
+          message:
+            'Authenticated account does not match the account that initiated OAuth2 linking',
+        });
       }
+      explicitLinkUserId = parsed.linkUserId;
+    } else if (parsed.intent !== 'login') {
+      throw new UnauthorizedException({
+        errorCode: 'OAUTH_STATE_INVALID_OR_EXPIRED',
+        message: 'OAuth2 state intent is invalid',
+      });
     }
 
     const profile =
       preResolvedProfile ??
       (await this.providerClient.exchangeCodeForProfile(enumValue, code));
 
-    return this.linkAndIssueSession(enumValue, profile, meta, linkUserId);
+    return this.linkAndIssueSession(enumValue, profile, meta, explicitLinkUserId);
   }
 
   async linkAndIssueSession(
@@ -371,8 +493,14 @@ export class OAuthLinkingService {
       });
     } else {
       const candidateUser = explicitLinkUserId
-        ? await this.prisma.user.findUnique({ where: { id: explicitLinkUserId } })
-        : await this.prisma.user.findUnique({ where: { email: normalizedEmail } });
+        ? await this.prisma.user.findUnique({
+            where: { id: explicitLinkUserId },
+            include: { oauthAccounts: true },
+          })
+        : await this.prisma.user.findUnique({
+            where: { email: normalizedEmail },
+            include: { oauthAccounts: true },
+          });
 
       if (!candidateUser) {
         throw new ForbiddenException({
@@ -386,6 +514,16 @@ export class OAuthLinkingService {
         throw new ForbiddenException({
           errorCode: 'ACCOUNT_NOT_ACTIVE',
           message: `Account status is ${candidateUser.status}`,
+        });
+      }
+
+      const existingSameProvider = (candidateUser.oauthAccounts ?? []).find(
+        (acc) => acc.provider === (provider as PrismaOAuthProvider),
+      );
+      if (existingSameProvider) {
+        throw new ForbiddenException({
+          errorCode: 'OAUTH_PROVIDER_ALREADY_LINKED',
+          message: `Provider ${provider} is already linked to a different external account for this user`,
         });
       }
 

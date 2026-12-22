@@ -136,7 +136,16 @@ describe('EPIC 3 — SysAdmin Settings, BullMQ Recovery, Immutable Audit Explore
 
       const backup = backupRes.body as ApiSchemas['BackupTriggerResponseDto'];
       expect(backup.triggered).toBe(true);
-      expect(backup.sizeBytes).toBeGreaterThan(50);
+      expect(backup.queueName).toBe('academic-workflows');
+      expect(backup.status).toBe('QUEUED');
+      expect(backup.jobId).toContain('backup-snapshot-');
+
+      const statusRes = await request(ctx.app.getHttpServer())
+        .get(`/api/v1/sysadmin/backups/${encodeURIComponent(backup.jobId)}`)
+        .set('Authorization', `Bearer ${sysAdmin.accessToken}`)
+        .expect(200);
+      expect(statusRes.body.jobId).toBe(backup.jobId);
+      expect(['QUEUED', 'ACTIVE', 'COMPLETED']).toContain(statusRes.body.status);
     });
 
     it('lists all 5 BullMQ queues, retries a synthetic failed job, and logs SYSADMIN_QUEUE_JOB_RETRY', async () => {

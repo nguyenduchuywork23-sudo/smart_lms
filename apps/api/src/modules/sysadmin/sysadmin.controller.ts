@@ -30,6 +30,7 @@ import {
 import {
   AuditLogExportQueryDto,
   AuditLogQueryDto,
+  BackupJobStatusResponseDto,
   BackupTriggerResponseDto,
   BullQueueStatsItemDto,
   InfrastructureOverviewResponseDto,
@@ -156,14 +157,28 @@ export class SysAdminController {
   @Post('backups/trigger')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
-    summary: 'Trigger logical configuration & catalog metadata backup snapshot to MinIO',
+    summary: 'Enqueue async logical configuration & catalog metadata backup snapshot onto academic-workflows Worker',
   })
   @ApiResponse({ status: 200, type: BackupTriggerResponseDto })
+  @ApiResponse({ status: 503, type: ApiErrorResponseDto })
   async triggerBackup(
     @CurrentUser() actor: AuthenticatedUser,
     @Req() req: AuthenticatedRequest,
   ): Promise<BackupTriggerResponseDto> {
     return this.sysAdminService.triggerMetadataBackup(actor, extractMeta(req));
+  }
+
+  @Get('backups/:jobId')
+  @ApiOperation({
+    summary: 'Inspect async metadata backup snapshot BullMQ job status and artifact details',
+  })
+  @ApiParam({ name: 'jobId', example: 'backup-snapshot-11111111-1111-4111-8111-111111111111' })
+  @ApiResponse({ status: 200, type: BackupJobStatusResponseDto })
+  @ApiResponse({ status: 404, type: ApiErrorResponseDto })
+  async getBackupStatus(
+    @Param('jobId') jobId: string,
+  ): Promise<BackupJobStatusResponseDto> {
+    return this.sysAdminService.getBackupJobStatus(jobId);
   }
 
   @Get('audit-logs')
