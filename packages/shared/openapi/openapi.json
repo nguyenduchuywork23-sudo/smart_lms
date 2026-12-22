@@ -196,7 +196,7 @@
     "/api/v1/auth/oauth/{provider}": {
       "get": {
         "operationId": "AuthController_startOAuth",
-        "summary": "Initiate OAuth2 SSO redirect (google, gitea, oidc)",
+        "summary": "Initiate OAuth2 SSO redirect (google, gitea, oidc) with browser-bound state cookie",
         "parameters": [
           {
             "name": "provider",
@@ -207,6 +207,18 @@
                 "google",
                 "gitea",
                 "oidc"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "name": "intent",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "enum": [
+                "login",
+                "link"
               ],
               "type": "string"
             }
@@ -247,7 +259,7 @@
     "/api/v1/auth/oauth/{provider}/callback": {
       "get": {
         "operationId": "AuthController_handleOAuthCallback",
-        "summary": "Handle OAuth2 SSO callback, link verified email account, and enforce 2FA gate",
+        "summary": "Handle OAuth2 SSO callback, validate single-use browser-bound state, link verified account, and enforce 2FA gate",
         "parameters": [
           {
             "name": "provider",
@@ -828,7 +840,7 @@
     "/api/v1/sysadmin/backups/trigger": {
       "post": {
         "operationId": "SysAdminController_triggerBackup",
-        "summary": "Trigger logical configuration & catalog metadata backup snapshot to MinIO",
+        "summary": "Enqueue async logical configuration & catalog metadata backup snapshot onto academic-workflows Worker",
         "parameters": [],
         "responses": {
           "200": {
@@ -837,6 +849,63 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BackupTriggerResponseDto"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponseDto"
+                }
+              }
+            }
+          }
+        },
+        "tags": [
+          "SysAdmin"
+        ],
+        "security": [
+          {
+            "access-token": []
+          }
+        ]
+      }
+    },
+    "/api/v1/sysadmin/backups/{jobId}": {
+      "get": {
+        "operationId": "SysAdminController_getBackupStatus",
+        "summary": "Inspect async metadata backup snapshot BullMQ job status and artifact details",
+        "parameters": [
+          {
+            "name": "jobId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "example": "backup-snapshot-11111111-1111-4111-8111-111111111111",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupJobStatusResponseDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorResponseDto"
                 }
               }
             }
@@ -5850,6 +5919,24 @@
             "type": "string",
             "format": "uuid"
           },
+          "jobId": {
+            "type": "string",
+            "example": "backup-snapshot-11111111-1111-4111-8111-111111111111"
+          },
+          "queueName": {
+            "type": "string",
+            "example": "academic-workflows"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "QUEUED",
+              "ACTIVE",
+              "COMPLETED",
+              "FAILED"
+            ],
+            "example": "QUEUED"
+          },
           "bucket": {
             "type": "string",
             "example": "lms-curriculum"
@@ -5860,7 +5947,7 @@
           },
           "sizeBytes": {
             "type": "number",
-            "example": 4096
+            "example": 0
           },
           "createdAt": {
             "type": "string",
@@ -5870,10 +5957,64 @@
         "required": [
           "triggered",
           "backupId",
+          "jobId",
+          "queueName",
+          "status",
           "bucket",
           "objectKey",
           "sizeBytes",
           "createdAt"
+        ]
+      },
+      "BackupJobStatusResponseDto": {
+        "type": "object",
+        "properties": {
+          "jobId": {
+            "type": "string",
+            "example": "backup-snapshot-11111111-1111-4111-8111-111111111111"
+          },
+          "queueName": {
+            "type": "string",
+            "example": "academic-workflows"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "QUEUED",
+              "ACTIVE",
+              "COMPLETED",
+              "FAILED"
+            ],
+            "example": "COMPLETED"
+          },
+          "attemptsMade": {
+            "type": "number",
+            "example": 1
+          },
+          "artifactKey": {
+            "type": "object",
+            "nullable": true,
+            "example": "lms-curriculum/system-backups/metadata-snapshot.json"
+          },
+          "sizeBytes": {
+            "type": "object",
+            "nullable": true,
+            "example": 4096
+          },
+          "failedReason": {
+            "type": "object",
+            "nullable": true
+          },
+          "finishedAt": {
+            "type": "object",
+            "nullable": true
+          }
+        },
+        "required": [
+          "jobId",
+          "queueName",
+          "status",
+          "attemptsMade"
         ]
       },
       "AuditLogItemDto": {

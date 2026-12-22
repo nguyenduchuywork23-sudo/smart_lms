@@ -14,10 +14,12 @@ import {
 import {
   AuditService,
   AuthenticatedUser,
-  decryptAes256Gcm,
-  encryptAes256Gcm,
+  decryptSettingSecretPayload,
+  EncryptedSettingEnvelope,
+  encryptSettingSecretPayload,
   maskSecretJson,
   RedisService,
+  resolveSettingsEncryptionKey,
 } from '../../common';
 import { PrismaService } from '../../prisma';
 import {
@@ -26,26 +28,6 @@ import {
   ToggleMaintenanceModeRequestDto,
   UpdateSystemSettingRequestDto,
 } from './dto/sysadmin.dto';
-
-interface EncryptedSecretEnvelope {
-  __aes256gcm: true;
-  ciphertext: string;
-  iv: string;
-  authTag: string;
-}
-
-function isEncryptedEnvelope(val: unknown): val is EncryptedSecretEnvelope {
-  if (val === null || typeof val !== 'object' || Array.isArray(val)) {
-    return false;
-  }
-  const obj = val as Record<string, unknown>;
-  return (
-    obj.__aes256gcm === true &&
-    typeof obj.ciphertext === 'string' &&
-    typeof obj.iv === 'string' &&
-    typeof obj.authTag === 'string'
-  );
-}
 
 const CATEGORY_VALIDATORS: Record<SettingCategory, z.ZodType<Record<string, JsonValue>>> = {
   [SettingCategory.STORAGE]: z
@@ -77,37 +59,15 @@ export class SysAdminSettingsService {
   ) {}
 
   private getSettingsEncryptionKey(): string {
-    return (
-      process.env.SETTINGS_ENCRYPTION_KEY ??
-      process.env.TOTP_ENCRYPTION_KEY ??
-      'fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210'
-    );
+    return resolveSettingsEncryptionKey();
   }
 
-  encryptSecretPayload(valueJson: JsonValue): EncryptedSecretEnvelope {
-    const serialized = JSON.stringify(valueJson);
-    const enc = encryptAes256Gcm(serialized, this.getSettingsEncryptionKey());
-    return {
-      __aes256gcm: true,
-      ciphertext: enc.ciphertext,
-      iv: enc.iv,
-      authTag: enc.authTag,
-    };
+  encryptSecretPayload(valueJson: JsonValue): EncryptedSettingEnvelope {
+    return encryptSettingSecretPayload(valueJson, this.getSettingsEncryptionKey());
   }
 
   decryptSecretPayload(storedJson: unknown): JsonValue {
-    if (isEncryptedEnvelope(storedJson)) {
-      const plaintext = decryptAes256Gcm(
-        {
-          ciphertext: storedJson.ciphertext,
-          iv: storedJson.iv,
-          authTag: storedJson.authTag,
-        },
-        this.getSettingsEncryptionKey(),
-      );
-      return JSON.parse(plaintext) as JsonValue;
-    }
-    return (storedJson ?? null) as JsonValue;
+    return decryptSettingSecretPayload(storedJson, this.getSettingsEncryptionKey());
   }
 
   serializeSetting(row: SystemSetting): SystemSettingItemDto {
@@ -182,11 +142,10 @@ export class SysAdminSettingsService {
 
     const afterAuditSafe = resolvedIsSecret ? maskSecretJson(dto.valueJson) : dto.valueJson;
 
-    // Preserve direct compatibility for gitea.adminToken while encrypting other secret payloads
-    const persistedJson: Prisma.InputJsonValue =
-      resolvedIsSecret && trimmedKey !== 'gitea.adminToken'
-        ? (this.encryptSecretPayload(dto.valueJson) as unknown as Prisma.InputJsonObject)
-        : (dto.valueJson as unknown as Prisma.InputJsonObject);
+    // Encrypt ALL secret SystemSettings (including gitea.adminToken) with AES-256-GCM
+    const persistedJson: Prisma.InputJsonValue = resolvedIsSecret
+      ? (this.encryptSecretPayload(dto.valueJson) as unknown as Prisma.InputJsonObject)
+      : (dto.valueJson as unknown as Prisma.InputJsonObject);
 
     const updated = await this.prisma.$transaction(async (tx) => {
       const saved = await tx.systemSetting.upsert({

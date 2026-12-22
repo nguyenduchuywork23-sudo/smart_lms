@@ -1,4 +1,5 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
+import { Optional } from '@nestjs/common';
 import { Job } from 'bullmq';
 import {
   AcademicWorkflowJobPayload,
@@ -12,9 +13,11 @@ import {
   SectionRole,
   SubmissionStatus,
 } from '@smart-lms/shared';
+import { RedisService } from '../../common';
 import { buildDoubleBlindPeerReviewPairs } from '../../modules/peer-review/peer-review-matcher.util';
 import { StorageService } from '../../modules/storage/storage.service';
 import { PrismaService } from '../../prisma';
+import { QueuesProducerService } from '../queues-producer.service';
 import {
   LMS_BULLMQ_CONFIG_KEY,
   QUEUE_CONCURRENCY,
@@ -137,8 +140,72 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
   constructor(
     private readonly prisma: PrismaService,
     private readonly storageService: StorageService,
+    @Optional() private readonly queuesProducer?: QueuesProducerService,
+    @Optional() private readonly redisService?: RedisService,
   ) {
     super();
+  }
+
+  /**
+   * Concurrency- and retry-safe idempotent AuditLog writer:
+   * 1) Acquires an atomic Redis SET NX EX key (when RedisService is injected) so two
+   *    simultaneous workers/retries cannot both pass the check.
+   * 2) Verifies PostgreSQL `AuditLog(action, targetId)` to preserve idempotency across
+   *    Redis restarts/evictions.
+   * 3) Releases the Redis claim if the DB write throws so genuine retries recover cleanly.
+   */
+  private async recordIdempotentWorkflowAudit(params: {
+    readonly action: string;
+    readonly targetEntity: string;
+    readonly dedupeKey: string;
+    readonly afterJson: Record<string, unknown>;
+  }): Promise<boolean> {
+    if (!this.prisma.auditLog?.create) {
+      return true;
+    }
+
+    const lockKey = `dedupe:workflow:${params.action}:${params.dedupeKey}`;
+    let claimedRedisLock = false;
+    if (this.redisService) {
+      const claimed = await this.redisService.setNx(lockKey, '1', 86_400);
+      if (!claimed) {
+        return false;
+      }
+      claimedRedisLock = true;
+    }
+
+    try {
+      const existing = this.prisma.auditLog.findFirst
+        ? await this.prisma.auditLog.findFirst({
+            where: {
+              action: params.action,
+              targetId: params.dedupeKey,
+            },
+            select: { id: true },
+          })
+        : null;
+
+      if (existing) {
+        return false;
+      }
+
+      await this.prisma.auditLog.create({
+        data: {
+          actorId: null,
+          actorRole: GlobalRole.SYSADMIN,
+          action: params.action,
+          targetEntity: params.targetEntity,
+          targetId: params.dedupeKey,
+          afterJson: params.afterJson as never,
+        },
+      });
+      return true;
+    } catch (err: unknown) {
+      if (claimedRedisLock && this.redisService) {
+        await this.redisService.del(lockKey).catch(() => undefined);
+      }
+      throw err;
+    }
   }
 
   async process(
@@ -189,11 +256,17 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
       case AcademicWorkflowType.AT_RISK_SCAN:
         return this.handleAtRiskScan(payload.sectionId);
       case AcademicWorkflowType.DEADLINE_NUDGE:
-        return this.handleDeadlineNudge(payload.sectionId, payload.assignmentId);
+        return this.handleDeadlineNudge(
+          payload.sectionId,
+          payload.assignmentId,
+          payload.hoursRemaining,
+        );
       case AcademicWorkflowType.SYSTEM_BACKUP_SNAPSHOT:
         return this.handleSystemBackupSnapshot(
           payload.requestedByUserId,
           payload.targetBucket,
+          payload.targetObjectKey,
+          payload.backupId,
         );
     }
   }
@@ -277,6 +350,8 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
     });
 
     let flaggedCount = 0;
+    let nudgesEnqueued = 0;
+    const dateBucket = now.toISOString().slice(0, 10);
 
     for (const section of sections) {
       const [telemetryRows, submissionRows] = await Promise.all([
@@ -326,6 +401,56 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
 
       flaggedCount += findings.length;
 
+      // Record deduplicated At-Risk audit trail & collect unique <24h assignments for DEADLINE_NUDGE
+      const assignmentsNeedingNudge = new Set<string>();
+      for (const finding of findings) {
+        for (const reason of finding.reasons) {
+          if (reason.startsWith('DEADLINE_UNDER_24H:')) {
+            const asgnId = reason.slice('DEADLINE_UNDER_24H:'.length).trim();
+            if (asgnId) {
+              assignmentsNeedingNudge.add(asgnId);
+            }
+          }
+        }
+
+        await this.recordIdempotentWorkflowAudit({
+          action: 'AT_RISK_LEARNER_FLAGGED',
+          targetEntity: 'CourseSection',
+          dedupeKey: finding.dedupeKey,
+          afterJson: {
+            sectionId: section.id,
+            studentId: finding.studentId,
+            inactiveDays: finding.inactiveDays,
+            reasons: finding.reasons,
+            dedupeKey: finding.dedupeKey,
+            deliveryMode: 'AUDIT_TRAIL_ONLY',
+          },
+        });
+      }
+
+      // Enqueue deduplicated DEADLINE_NUDGE jobs (1 job per section + assignment + UTC day)
+      if (this.queuesProducer) {
+        for (const assignmentId of assignmentsNeedingNudge) {
+          const nudgeJobId = `deadline-nudge-${section.id}-${assignmentId}-${dateBucket}`;
+          const existingNudgeJob = await this.queuesProducer
+            .getQueue(QUEUE_NAMES.ACADEMIC_WORKFLOWS)
+            .getJob(nudgeJobId)
+            .catch(() => null);
+          if (!existingNudgeJob) {
+            await this.queuesProducer.enqueueAcademicWorkflow(
+              {
+                workflowType: AcademicWorkflowType.DEADLINE_NUDGE,
+                sectionId: section.id,
+                assignmentId,
+                hoursRemaining: 24,
+              },
+              { jobId: nudgeJobId },
+            );
+            nudgesEnqueued += 1;
+          }
+        }
+      }
+
       // Auto-dispatch peer reviews for past-cutoff assignments with peerReviewEnabled === true
       for (const asgn of section.assignments ?? []) {
         if (asgn.peerReviewEnabled && asgn.hardCutOffDate <= now) {
@@ -345,15 +470,40 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
     return {
       workflowType: AcademicWorkflowType.AT_RISK_SCAN,
       processedCount: flaggedCount,
-      summary: `Evaluated ${sections.length} section(s); identified ${flaggedCount} at-risk learner(s)`,
+      summary: `Evaluated ${sections.length} section(s); identified ${flaggedCount} at-risk learner(s); enqueued ${nudgesEnqueued} deadline nudge job(s)`,
     };
   }
 
   private async handleDeadlineNudge(
     sectionId: string,
     assignmentId: string,
+    hoursRemaining = 24,
   ): Promise<AcademicWorkflowJobResult> {
-    const [enrollments, submittedRows] = await Promise.all([
+    const now = new Date();
+    const dateBucket = now.toISOString().slice(0, 10);
+    const windowMs = Math.max(1, hoursRemaining) * 3_600_000;
+
+    // Fail-closed: DB query errors MUST throw; missing/unpublished/cross-section assignments MUST NOT create reminders
+    const assignment = await this.prisma.assignment.findUnique({
+      where: { id: assignmentId },
+      select: {
+        id: true,
+        sectionId: true,
+        title: true,
+        dueDate: true,
+        isPublished: true,
+      },
+    });
+
+    if (!assignment || assignment.sectionId !== sectionId || assignment.isPublished === false) {
+      return {
+        workflowType: AcademicWorkflowType.DEADLINE_NUDGE,
+        processedCount: 0,
+        summary: `Skipped deadline nudge: assignment ${assignmentId} not found, unpublished, or outside section ${sectionId}`,
+      };
+    }
+
+    const [enrollments, submissionRows] = await Promise.all([
       this.prisma.courseEnrollment.findMany({
         where: {
           sectionId,
@@ -365,32 +515,79 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
       this.prisma.submission.findMany({
         where: {
           assignmentId,
-          latestAttemptNumber: { gt: 0 },
         },
-        select: { studentId: true },
+        select: { studentId: true, latestAttemptNumber: true, effectiveDueDate: true },
       }),
     ]);
 
-    const submittedSet = new Set(submittedRows.map((s) => s.studentId));
-    const pendingStudents = enrollments.filter((e) => !submittedSet.has(e.userId));
+    const submissionByStudent = new Map<
+      string,
+      { latestAttemptNumber: number; effectiveDueDate: Date | null }
+    >();
+    for (const row of submissionRows) {
+      submissionByStudent.set(row.studentId, {
+        latestAttemptNumber: row.latestAttemptNumber ?? 0,
+        effectiveDueDate: row.effectiveDueDate ?? null,
+      });
+    }
+
+    const pendingStudents = enrollments.filter((e) => {
+      const sub = submissionByStudent.get(e.userId);
+      if (sub && sub.latestAttemptNumber > 0) {
+        return false;
+      }
+      const personalDue = sub?.effectiveDueDate ?? assignment.dueDate;
+      const remainingMs = personalDue.getTime() - now.getTime();
+      return remainingMs > 0 && remainingMs <= windowMs;
+    });
+
+    let recordedCount = 0;
+    for (const student of pendingStudents) {
+      const dedupeKey = `deadline-nudge-${sectionId}-${assignmentId}-${student.userId}-${dateBucket}`;
+      const recorded = await this.recordIdempotentWorkflowAudit({
+        action: 'DEADLINE_NUDGE_RECORDED',
+        targetEntity: 'Assignment',
+        dedupeKey,
+        afterJson: {
+          sectionId,
+          assignmentId,
+          assignmentTitle: assignment.title,
+          studentId: student.userId,
+          hoursRemaining,
+          dedupeKey,
+          deliveryMode: 'AUDIT_TRAIL_ONLY',
+        },
+      });
+      if (recorded) {
+        recordedCount += 1;
+      }
+    }
 
     return {
       workflowType: AcademicWorkflowType.DEADLINE_NUDGE,
-      processedCount: pendingStudents.length,
-      summary: `Prepared ${pendingStudents.length} upcoming deadline reminder(s)`,
+      processedCount: recordedCount,
+      summary: `Recorded ${recordedCount} deduplicated deadline reminder(s) out of ${pendingStudents.length} eligible student(s)`,
     };
   }
 
   private async handleSystemBackupSnapshot(
     requestedByUserId?: string,
     targetBucket?: string,
-  ): Promise<AcademicWorkflowJobResult> {
-    const [settings, terms, departments, courses, sections] = await Promise.all([
+    targetObjectKey?: string,
+    backupId?: string,
+  ): Promise<AcademicWorkflowJobResult & { readonly sizeBytes: number }> {
+    const [settings, terms, departments, courses, sections, userGroups] = await Promise.all([
       this.prisma.systemSetting.findMany({ orderBy: { key: 'asc' } }),
       this.prisma.academicTerm.findMany({ orderBy: { startDate: 'desc' } }),
       this.prisma.department.findMany({ orderBy: { code: 'asc' } }),
       this.prisma.course.findMany({ orderBy: { code: 'asc' } }),
       this.prisma.courseSection.findMany({ orderBy: { createdAt: 'desc' } }),
+      this.prisma.user?.groupBy
+        ? this.prisma.user.groupBy({
+            by: ['role'],
+            _count: { _all: true },
+          })
+        : Promise.resolve([]),
     ]);
 
     const maskedSettings = settings.map((s) => ({
@@ -402,11 +599,19 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
       valueJson: s.isSecret ? '[REDACTED_SECRET]' : s.valueJson,
     }));
 
+    const userCounts = userGroups.map((g) => ({
+      role: g.role,
+      count: g._count._all,
+    }));
+
     const timestampSlug = new Date().toISOString().replace(/[:.]/g, '-');
+    const resolvedBackupId = backupId ?? `snapshot-${timestampSlug}`;
     const bucket = targetBucket ?? LMS_MINIO_BUCKETS.CURRICULUM;
-    const objectKey = `system-backups/metadata-snapshot-${timestampSlug}.json`;
+    const objectKey =
+      targetObjectKey ?? `system-backups/metadata-snapshot-${timestampSlug}.json`;
 
     const snapshotResult = await this.storageService.putJsonSnapshot(bucket, objectKey, {
+      backupId: resolvedBackupId,
       exportedAt: new Date().toISOString(),
       requestedByUserId: requestedByUserId ?? null,
       counts: {
@@ -416,6 +621,7 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
         courses: courses.length,
         sections: sections.length,
       },
+      userCounts,
       settings: maskedSettings,
       terms,
       departments,
@@ -429,8 +635,9 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
         actorRole: GlobalRole.SYSADMIN,
         action: 'SYSADMIN_BACKUP_SNAPSHOT_COMPLETED',
         targetEntity: 'SystemBackup',
-        targetId: snapshotResult.key,
+        targetId: resolvedBackupId,
         afterJson: {
+          backupId: resolvedBackupId,
           bucket: snapshotResult.bucket,
           objectKey: snapshotResult.key,
           byteLength: snapshotResult.byteLength,
@@ -447,6 +654,7 @@ export class AcademicWorkflowsProcessor extends WorkerHost {
         courses.length +
         sections.length,
       artifactKey: `${snapshotResult.bucket}/${snapshotResult.key}`,
+      sizeBytes: snapshotResult.byteLength,
       summary: `Metadata snapshot uploaded to ${snapshotResult.bucket}/${snapshotResult.key} (${snapshotResult.byteLength} bytes)`,
     };
   }

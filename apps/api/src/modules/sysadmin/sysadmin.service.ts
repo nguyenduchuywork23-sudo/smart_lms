@@ -5,16 +5,24 @@ import {
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import {
+  Injectable,
+  NotFoundException,
+  OnModuleDestroy,
+  Optional,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { GlobalRole as PrismaGlobalRole, Prisma } from '@prisma/client';
 import { stringify } from 'csv-stringify/sync';
-import { GlobalRole, JsonValue } from '@smart-lms/shared';
+import { AcademicWorkflowType, GlobalRole, JsonValue } from '@smart-lms/shared';
 import { AuditService, AuthenticatedUser, RedisService } from '../../common';
 import { PrismaService } from '../../prisma';
+import { QUEUE_NAMES, QueuesProducerService } from '../../queues';
 import {
   AuditLogExportQueryDto,
   AuditLogItemDto,
   AuditLogQueryDto,
+  BackupJobStatusResponseDto,
   BackupTriggerResponseDto,
   InfrastructureOverviewResponseDto,
   MinioBucketStatDto,
@@ -39,6 +47,7 @@ export class SysAdminService implements OnModuleDestroy {
     private readonly redisService: RedisService,
     private readonly auditService: AuditService,
     private readonly settingsService: SysAdminSettingsService,
+    @Optional() private readonly queuesProducer?: QueuesProducerService,
   ) {
     this.minioEndpoint =
       process.env.MINIO_INTERNAL_ENDPOINT ??
@@ -109,62 +118,72 @@ export class SysAdminService implements OnModuleDestroy {
     actor: AuthenticatedUser,
     meta: { ipAddress: string | null; userAgent: string | null },
   ): Promise<BackupTriggerResponseDto> {
+    if (!this.queuesProducer) {
+      throw new ServiceUnavailableException({
+        errorCode: 'BACKUP_QUEUE_UNAVAILABLE',
+        message: 'Academic workflows BullMQ producer is not available',
+      });
+    }
+
     const backupId = crypto.randomUUID();
     const createdAt = new Date().toISOString();
-
-    const [settings, terms, departments, courses, sections, userCounts] = await Promise.all([
-      this.settingsService.listSettings(),
-      this.prisma.academicTerm.findMany({ orderBy: { startDate: 'desc' } }),
-      this.prisma.department.findMany({ orderBy: { code: 'asc' } }),
-      this.prisma.course.findMany({ orderBy: { code: 'asc' } }),
-      this.prisma.courseSection.findMany({ orderBy: { createdAt: 'desc' } }),
-      this.prisma.user.groupBy({
-        by: ['role'],
-        _count: { _all: true },
-      }),
-    ]);
-
-    const snapshotPayload = {
-      backupId,
-      createdAt,
-      triggeredBy: actor.sub,
-      settings,
-      catalog: {
-        terms,
-        departments,
-        courses,
-        sections,
-      },
-      userCounts: userCounts.map((g) => ({
-        role: g.role,
-        count: g._count._all,
-      })),
-    };
-
-    const jsonBuffer = Buffer.from(JSON.stringify(snapshotPayload, null, 2), 'utf8');
     const bucket = CANONICAL_BUCKETS[0] ?? 'lms-curriculum';
     const safeTimestamp = createdAt.replace(/[:.]/g, '-');
     const objectKey = `system-backups/metadata-snapshot-${safeTimestamp}-${backupId.slice(0, 8)}.json`;
+    const jobId = `backup-snapshot-${backupId}`;
 
-    await this.s3Client.send(
-      new PutObjectCommand({
-        Bucket: bucket,
-        Key: objectKey,
-        Body: jsonBuffer,
-        ContentType: 'application/json',
-      }),
-    );
+    let enqueuedJobId = jobId;
+    try {
+      const job = await this.queuesProducer.enqueueAcademicWorkflow(
+        {
+          workflowType: AcademicWorkflowType.SYSTEM_BACKUP_SNAPSHOT,
+          backupId,
+          requestedByUserId: actor.sub,
+          targetBucket: bucket,
+          targetObjectKey: objectKey,
+          triggeredAtIso: createdAt,
+        },
+        { jobId },
+      );
+      enqueuedJobId = String(job.id ?? jobId);
+    } catch (err: unknown) {
+      const reason = err instanceof Error ? err.message : 'Unable to enqueue backup snapshot job';
+      await this.auditService
+        .record({
+          actorId: actor.sub,
+          actorRole: GlobalRole.SYSADMIN,
+          action: 'SYSADMIN_BACKUP_SNAPSHOT_ENQUEUE_FAILED',
+          targetEntity: 'SystemBackup',
+          targetId: backupId,
+          afterJson: {
+            jobId,
+            queueName: QUEUE_NAMES.ACADEMIC_WORKFLOWS,
+            status: 'FAILED',
+            error: reason,
+          },
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+        })
+        .catch(() => undefined);
+
+      throw new ServiceUnavailableException({
+        errorCode: 'BACKUP_QUEUE_UNAVAILABLE',
+        message: `Failed to enqueue metadata backup snapshot job: ${reason}`,
+      });
+    }
 
     await this.auditService.record({
       actorId: actor.sub,
       actorRole: GlobalRole.SYSADMIN,
-      action: 'SYSADMIN_BACKUP_SNAPSHOT_TRIGGERED',
+      action: 'SYSADMIN_BACKUP_SNAPSHOT_QUEUED',
       targetEntity: 'SystemBackup',
       targetId: backupId,
       afterJson: {
+        jobId: enqueuedJobId,
+        queueName: QUEUE_NAMES.ACADEMIC_WORKFLOWS,
+        status: 'QUEUED',
         bucket,
         objectKey,
-        sizeBytes: jsonBuffer.byteLength,
       },
       ipAddress: meta.ipAddress,
       userAgent: meta.userAgent,
@@ -173,10 +192,71 @@ export class SysAdminService implements OnModuleDestroy {
     return {
       triggered: true,
       backupId,
+      jobId: enqueuedJobId,
+      queueName: QUEUE_NAMES.ACADEMIC_WORKFLOWS,
+      status: 'QUEUED',
       bucket,
       objectKey,
-      sizeBytes: jsonBuffer.byteLength,
+      sizeBytes: 0,
       createdAt,
+    };
+  }
+
+  async getBackupJobStatus(jobId: string): Promise<BackupJobStatusResponseDto> {
+    if (!this.queuesProducer) {
+      throw new ServiceUnavailableException({
+        errorCode: 'BACKUP_QUEUE_UNAVAILABLE',
+        message: 'Academic workflows BullMQ producer is not available',
+      });
+    }
+
+    const queue = this.queuesProducer.getQueue(QUEUE_NAMES.ACADEMIC_WORKFLOWS);
+    const job = await queue.getJob(jobId);
+    const jobData =
+      job?.data && typeof job.data === 'object'
+        ? (job.data as Record<string, unknown>)
+        : null;
+    const isBackupJob =
+      jobData?.workflowType === AcademicWorkflowType.SYSTEM_BACKUP_SNAPSHOT;
+    if (!job || !isBackupJob) {
+      throw new NotFoundException({
+        errorCode: 'BACKUP_JOB_NOT_FOUND',
+        message: `Backup snapshot job '${jobId}' was not found`,
+      });
+    }
+
+    const state = await job.getState();
+    const mappedStatus: BackupJobStatusResponseDto['status'] =
+      state === 'completed'
+        ? 'COMPLETED'
+        : state === 'failed'
+          ? 'FAILED'
+          : state === 'active'
+            ? 'ACTIVE'
+            : 'QUEUED';
+
+    const rv =
+      job.returnvalue && typeof job.returnvalue === 'object'
+        ? (job.returnvalue as Record<string, unknown>)
+        : null;
+    const artifactKey = typeof rv?.artifactKey === 'string' ? rv.artifactKey : null;
+    const sizeBytes =
+      typeof rv?.sizeBytes === 'number'
+        ? rv.sizeBytes
+        : typeof rv?.byteLength === 'number'
+          ? rv.byteLength
+          : null;
+
+    return {
+      jobId: String(job.id ?? jobId),
+      queueName: QUEUE_NAMES.ACADEMIC_WORKFLOWS,
+      status: mappedStatus,
+      attemptsMade: job.attemptsMade,
+      artifactKey,
+      sizeBytes,
+      failedReason: job.failedReason ?? null,
+      finishedAt:
+        typeof job.finishedOn === 'number' ? new Date(job.finishedOn).toISOString() : null,
     };
   }
 
