@@ -71,4 +71,15 @@ describe('MaintenanceGuard', () => {
     const loginCase = buildContext({ isPublic: false, url: '/api/v1/auth/login' });
     await expect(new MaintenanceGuard(loginCase.reflector, mockRedis).canActivate(loginCase.ctx)).resolves.toBe(true);
   });
+
+  it('allows normal requests when maintenance flag is unset or 0', async () => {
+    const mockRedis = {
+      get: jest.fn().mockResolvedValue(null),
+    } as unknown as RedisService;
+
+    const normalCase = buildContext({ role: GlobalRole.STUDENT, url: '/api/v1/sections' });
+    await expect(
+      new MaintenanceGuard(normalCase.reflector, mockRedis).canActivate(normalCase.ctx),
+    ).resolves.toBe(true);
+  });
 });

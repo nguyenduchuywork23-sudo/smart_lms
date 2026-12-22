@@ -138,4 +138,68 @@ describe('IntegrityModule (US-031 Severity Escalation & US-032 Proctoring Risk T
       300,
     );
   });
+
+  it('sorts tied severity sessions by maxTabSwitchCount then lastEventAt', () => {
+    const base = {
+      studentName: 'Test',
+      studentEmail: 't@lms.edu',
+      institutionalCode: 'S',
+      lessonId: 'l-1',
+      assignmentId: null,
+      eventType: IntegrityEventType.TAB_BLUR,
+      snapshotMinioKey: null,
+      snapshotSha256: null,
+      severity: RiskSeverity.HIGH,
+      ipAddress: '127.0.0.1',
+    };
+    const res = aggregateProctoringSessions([
+      {
+        ...base,
+        id: 'e1',
+        studentId: 's1',
+        sessionToken: 'tok-1',
+        tabSwitchCount: 3,
+        occurredAt: new Date('2026-11-10T10:00:00Z'),
+      },
+      {
+        ...base,
+        id: 'e1b',
+        studentId: 's1',
+        sessionToken: 'tok-1',
+        tabSwitchCount: 2,
+        occurredAt: new Date('2026-11-10T09:50:00Z'),
+      },
+      {
+        ...base,
+        id: 'e2',
+        studentId: 's2',
+        sessionToken: 'tok-2',
+        tabSwitchCount: 4,
+        occurredAt: new Date('2026-11-10T09:00:00Z'),
+      },
+      {
+        ...base,
+        id: 'e3',
+        studentId: 's3',
+        sessionToken: 'tok-3',
+        tabSwitchCount: 3,
+        occurredAt: new Date('2026-11-10T11:00:00Z'),
+      },
+    ]);
+    expect(res.map((s) => s.sessionToken)).toEqual(['tok-2', 'tok-3', 'tok-1']);
+    expect(aggregateProctoringSessions(
+      [
+        {
+          ...base,
+          id: 'e4',
+          studentId: 's4',
+          sessionToken: 'tok-4',
+          tabSwitchCount: 1,
+          severity: RiskSeverity.LOW,
+          occurredAt: new Date('2026-11-10T11:00:00Z'),
+        },
+      ],
+      RiskSeverity.CRITICAL,
+    )).toEqual([]);
+  });
 });

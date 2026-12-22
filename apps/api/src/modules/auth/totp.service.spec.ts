@@ -1,11 +1,14 @@
-import { UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { GlobalRole as PrismaGlobalRole, UserStatus as PrismaUserStatus } from '@prisma/client';
 import { AuthChallenge, AuthTokenScope, GlobalRole } from '@smart-lms/shared';
 import {
   AuditService,
   AuthenticatedUser,
   decryptAes256Gcm,
+  deriveAes256Key,
   encryptAes256Gcm,
+  maskSecretJson,
+  maskSecretString,
   RedisService,
 } from '../../common';
 import { PrismaService } from '../../prisma';
@@ -236,5 +239,140 @@ describe('TotpService (AES-256-GCM, RFC 6238, Replay Lock & Single-Use Recovery 
     const subsequent = await service.setupTotp(sysadminAuthUser);
     expect(subsequent.secret).toBe(concurrent1.secret);
     expect(upsertMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('covers crypto.util non-hex key derivation and secret masking helpers', () => {
+    const derived = deriveAes256Key('passphrase-material');
+    expect(derived).toHaveLength(32);
+    expect(maskSecretString('')).toBe('********');
+    expect(maskSecretString('abcd')).toBe('********');
+    expect(maskSecretString('super-secret-1234')).toBe('********1234');
+    expect(
+      maskSecretJson({ token: 'secret-9876', list: ['abcd', 42], flag: true }),
+    ).toEqual({ token: '********9876', list: ['********', 42], flag: true });
+  });
+
+  it('covers TotpService error branches: user not found, already enabled, invalid format, setup required, invalid OTP, and verify TOTP not enabled', async () => {
+    const meta = { ipAddress: '127.0.0.1', userAgent: 'Jest', deviceInfo: null };
+    const findUnique = jest.fn();
+    const mockPrisma = {
+      user: { findUnique },
+      totpSecret: { upsert: jest.fn().mockResolvedValue({}) },
+    } as unknown as PrismaService;
+    const mockRedis = { setNx: jest.fn().mockResolvedValue(true) } as unknown as RedisService;
+    const mockAudit = { record: jest.fn().mockResolvedValue({}) } as unknown as AuditService;
+    const mockRotation = {
+      upgradeSessionAfter2fa: jest.fn().mockResolvedValue({ accessToken: 'ok' }),
+    } as unknown as TokenRotationService;
+    const service = new TotpService(mockPrisma, mockRedis, mockAudit, mockRotation);
+
+    // setupTotp: user not found -> 401
+    findUnique.mockResolvedValueOnce(null);
+    await expect(service.setupTotp(sysadminAuthUser)).rejects.toThrow(UnauthorizedException);
+
+    // setupTotp: already enabled without tfaVerified -> 403
+    findUnique.mockResolvedValueOnce({
+      id: sysadminAuthUser.sub,
+      email: sysadminAuthUser.email,
+      totpEnabled: true,
+      totpSecret: null,
+    });
+    await expect(service.setupTotp(sysadminAuthUser)).rejects.toThrow(ForbiddenException);
+
+    // enableTotp: invalid format -> 400
+    await expect(service.enableTotp(sysadminAuthUser, 'abc', meta)).rejects.toThrow(
+      BadRequestException,
+    );
+
+    // enableTotp: missing setup -> 400
+    findUnique.mockResolvedValueOnce(null);
+    await expect(service.enableTotp(sysadminAuthUser, '123456', meta)).rejects.toThrow(
+      BadRequestException,
+    );
+
+    // Fix clock and derive a deterministic invalid OTP guaranteed outside the ±1 step window
+    const fixedNowMs = Date.UTC(2026, 0, 1, 0, 0, 15);
+    const nowSpy = jest.spyOn(Date, 'now').mockReturnValue(fixedNowMs);
+    try {
+      const testSecret = 'JBSWY3DPEHPK3PXP';
+      const validWindowCodes = new Set<string>();
+      for (const offsetMs of [-30_000, 0, 30_000]) {
+        nowSpy.mockReturnValue(fixedNowMs + offsetMs);
+        validWindowCodes.add(service.generateValidCodeForSecret(testSecret));
+      }
+      nowSpy.mockReturnValue(fixedNowMs);
+      const invalidOtp = ['000000', '111111', '222222', '333333'].find(
+        (candidate) => !validWindowCodes.has(candidate),
+      )!;
+      const validOtp = service.generateValidCodeForSecret(testSecret);
+
+      // enableTotp: invalid OTP code -> 400
+      const enc = encryptAes256Gcm(testSecret, encKey);
+      findUnique.mockResolvedValueOnce({
+        id: sysadminAuthUser.sub,
+        email: sysadminAuthUser.email,
+        role: PrismaGlobalRole.SYSADMIN,
+        totpEnabled: false,
+        totpSecret: {
+          encryptedSecret: enc.ciphertext,
+          iv: enc.iv,
+          authTag: enc.authTag,
+          recoveryCodesHash: [],
+          verifiedAt: null,
+        },
+        oauthAccounts: [],
+      });
+      await expect(service.enableTotp(sysadminAuthUser, invalidOtp, meta)).rejects.toThrow(
+        BadRequestException,
+      );
+
+      // verifyTotpOrRecoveryCode: not enabled -> 400
+      findUnique.mockResolvedValueOnce({
+        id: sysadminAuthUser.sub,
+        totpEnabled: false,
+        totpSecret: null,
+      });
+      await expect(service.verifyTotpOrRecoveryCode(sysadminAuthUser, '123456', meta)).rejects.toThrow(
+        BadRequestException,
+      );
+
+      // verifyTotpOrRecoveryCode: invalid 6-digit OTP -> 401
+      findUnique.mockResolvedValueOnce({
+        id: sysadminAuthUser.sub,
+        role: PrismaGlobalRole.SYSADMIN,
+        totpEnabled: true,
+        totpSecret: {
+          encryptedSecret: enc.ciphertext,
+          iv: enc.iv,
+          authTag: enc.authTag,
+          recoveryCodesHash: [],
+          verifiedAt: new Date(fixedNowMs),
+        },
+        oauthAccounts: [],
+      });
+      await expect(service.verifyTotpOrRecoveryCode(sysadminAuthUser, invalidOtp, meta)).rejects.toThrow(
+        UnauthorizedException,
+      );
+
+      // verifyTotpOrRecoveryCode: valid 6-digit OTP -> upgrades session
+      findUnique.mockResolvedValueOnce({
+        id: sysadminAuthUser.sub,
+        role: PrismaGlobalRole.SYSADMIN,
+        totpEnabled: true,
+        totpSecret: {
+          encryptedSecret: enc.ciphertext,
+          iv: enc.iv,
+          authTag: enc.authTag,
+          recoveryCodesHash: [],
+          verifiedAt: new Date(fixedNowMs),
+        },
+        oauthAccounts: [],
+      });
+      await expect(
+        service.verifyTotpOrRecoveryCode(sysadminAuthUser, validOtp, meta),
+      ).resolves.toEqual({ accessToken: 'ok' });
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 });

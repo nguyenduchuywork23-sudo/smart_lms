@@ -88,6 +88,22 @@ describe('EPIC 6 Assignments, Rubrics, Late-Penalty Formula & Autograder Overlay
         maxLatePenaltyPercent: 50,
       });
       expect(pastCutoff.exceededHardCutoff).toBe(true);
+      expect(pastCutoff.isLate).toBe(true);
+      expect(pastCutoff.lateDays).toBe(8);
+
+      // Edge case: hardCutOffDate earlier than dueDate so submittedAt > cutoff but <= deadline
+      const oddCutoff = calculateLateSubmissionPenalty({
+        submittedAt: new Date('2026-10-10T10:00:00.000Z'),
+        dueDate,
+        hardCutOffDate: new Date('2026-10-09T12:00:00.000Z'),
+        latePenaltyPerDayPercent: 10,
+        maxLatePenaltyPercent: 50,
+      });
+      expect(oddCutoff.exceededHardCutoff).toBe(true);
+      expect(oddCutoff.isLate).toBe(false);
+      expect(oddCutoff.lateDays).toBe(0);
+      expect(oddCutoff.lateDurationMinutes).toBe(0);
+      expect(oddCutoff.latePenaltyPercent).toBe(0);
     });
   });
 

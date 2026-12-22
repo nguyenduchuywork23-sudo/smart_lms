@@ -4,7 +4,11 @@ import { GlobalRole as PrismaGlobalRole, UserStatus as PrismaUserStatus } from '
 import { AuthChallenge, GlobalRole } from '@smart-lms/shared';
 import { AuditService, RedisService, sha256Hex } from '../../common';
 import { PrismaService } from '../../prisma';
-import { TokenRotationService, UserWithOAuth } from './token-rotation.service';
+import {
+  summarizeDeviceFromUserAgent,
+  TokenRotationService,
+  UserWithOAuth,
+} from './token-rotation.service';
 
 describe('TokenRotationService (Rotation & Reuse Detection)', () => {
   const jwtService = new JwtService({
@@ -159,5 +163,116 @@ describe('TokenRotationService (Rotation & Reuse Detection)', () => {
         targetId: familyId,
       }),
     );
+  });
+
+  it('covers summarizeDeviceFromUserAgent, determineLoginGate, malformed/expired/mismatched/locked refresh tokens, upgrade, revokeAll, unblock & blacklistJti', async () => {
+    expect(summarizeDeviceFromUserAgent(null)).toBeNull();
+    expect(summarizeDeviceFromUserAgent('Edg/120 Windows')).toBe('Edge on Windows');
+    expect(summarizeDeviceFromUserAgent('Chrome/120 Mac OS')).toBe('Chrome on macOS');
+    expect(summarizeDeviceFromUserAgent('Firefox/120 Linux')).toBe('Firefox on Linux');
+    expect(summarizeDeviceFromUserAgent('Safari/17 Android')).toBe('Safari on Android');
+    expect(summarizeDeviceFromUserAgent('Playwright iPhone')).toBe('Playwright on iOS');
+    expect(summarizeDeviceFromUserAgent('CustomClient')).toBe('Browser/API Client on Unknown OS');
+
+    const mockPrisma = {
+      refreshTokenSession: {
+        findUnique: jest.fn(),
+        findMany: jest.fn().mockResolvedValue([{ id: 's1' }]),
+        create: jest.fn().mockResolvedValue({}),
+        update: jest.fn().mockResolvedValue({}),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      $transaction: jest.fn().mockImplementation(async (cb: (tx: unknown) => Promise<unknown>) =>
+        cb(mockPrisma),
+      ),
+    } as unknown as PrismaService;
+    const mockRedis = {
+      get: jest.fn().mockResolvedValue(null),
+      set: jest.fn().mockResolvedValue(undefined),
+      del: jest.fn().mockResolvedValue(1),
+      saddWithTtl: jest.fn().mockResolvedValue(undefined),
+      smembers: jest.fn().mockResolvedValue(['j1', 'j2']),
+    } as unknown as RedisService;
+    const mockAudit = { record: jest.fn().mockResolvedValue({}) } as unknown as AuditService;
+
+    const service = new TokenRotationService(mockPrisma, jwtService, mockRedis, mockAudit);
+    const meta = { ipAddress: '127.0.0.1', userAgent: 'Chrome/120 Linux', deviceInfo: null };
+
+    // determineLoginGate branches
+    expect(service.determineLoginGate({ role: GlobalRole.SYSADMIN, totpEnabled: false }).challenge).toBe(
+      AuthChallenge.TFA_SETUP_REQUIRED,
+    );
+    expect(service.determineLoginGate({ role: GlobalRole.TEACHER, totpEnabled: true }).challenge).toBe(
+      AuthChallenge.TFA_VERIFY_REQUIRED,
+    );
+    expect(service.determineLoginGate({ role: GlobalRole.STUDENT, totpEnabled: false }).challenge).toBe(
+      AuthChallenge.NONE,
+    );
+
+    // Missing / malformed / not-found refresh tokens
+    await expect(service.rotateRefreshToken(undefined, meta)).rejects.toThrow(UnauthorizedException);
+    await expect(service.rotateRefreshToken('.secret', meta)).rejects.toThrow(UnauthorizedException);
+    (mockPrisma.refreshTokenSession.findUnique as jest.Mock).mockResolvedValueOnce(null);
+    await expect(service.rotateRefreshToken('missing.secret', meta)).rejects.toThrow(
+      UnauthorizedException,
+    );
+
+    // Wrong secret hash
+    (mockPrisma.refreshTokenSession.findUnique as jest.Mock).mockResolvedValueOnce({
+      id: 's1',
+      userId: sampleStudent.id,
+      tokenFamilyId: 'fam-1',
+      tokenHash: sha256Hex('correct-secret'),
+      revokedAt: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      user: sampleStudent,
+    });
+    await expect(service.rotateRefreshToken('s1.wrong-secret', meta)).rejects.toThrow(
+      UnauthorizedException,
+    );
+
+    // Expired session
+    (mockPrisma.refreshTokenSession.findUnique as jest.Mock).mockResolvedValueOnce({
+      id: 's1',
+      userId: sampleStudent.id,
+      tokenFamilyId: 'fam-1',
+      tokenHash: sha256Hex('secret'),
+      revokedAt: null,
+      expiresAt: new Date(Date.now() - 1000),
+      user: sampleStudent,
+    });
+    await expect(service.rotateRefreshToken('s1.secret', meta)).rejects.toThrow(
+      UnauthorizedException,
+    );
+
+    // Inactive/locked user
+    (mockPrisma.refreshTokenSession.findUnique as jest.Mock).mockResolvedValueOnce({
+      id: 's1',
+      userId: sampleStudent.id,
+      tokenFamilyId: 'fam-1',
+      tokenHash: sha256Hex('secret'),
+      revokedAt: null,
+      expiresAt: new Date(Date.now() + 60_000),
+      user: { ...sampleStudent, status: PrismaUserStatus.LOCKED },
+    });
+    await expect(service.rotateRefreshToken('s1.secret', meta)).rejects.toThrow(
+      UnauthorizedException,
+    );
+
+    // upgradeSessionAfter2fa
+    (mockPrisma.refreshTokenSession.findUnique as jest.Mock).mockResolvedValueOnce({
+      id: 'prev-1',
+      tokenFamilyId: 'fam-1',
+      revokedAt: null,
+    });
+    const upgraded = await service.upgradeSessionAfter2fa(sampleStudent, 'prev-1', 'old-jti', meta);
+    expect(upgraded.user.tfaVerified).toBe(true);
+
+    // revokeAllUserSessions with block flag, unblockUserTokens, blacklistJti empty/valid
+    await expect(service.revokeAllUserSessions(sampleStudent.id, 'LOCKED', true)).resolves.toBe(1);
+    await service.unblockUserTokens(sampleStudent.id);
+    await service.blacklistJti('');
+    await service.blacklistJti('jti-x');
+    expect(mockRedis.del).toHaveBeenCalledWith(`rt:user-blocked:${sampleStudent.id}`);
   });
 });
